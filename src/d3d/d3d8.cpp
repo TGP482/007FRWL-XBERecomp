@@ -632,9 +632,10 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
     return 0;
 }
 
+// the game's present parameters ask for no multisampling (0x11, 0x267C60) and it never calls SetBackBufferScale
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
+    if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4], 1, 1);
     return 0;
 }
 
