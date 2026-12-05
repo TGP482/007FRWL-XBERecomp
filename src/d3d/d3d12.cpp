@@ -36,6 +36,7 @@
 #include "common/options.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "d3d/backend_common.h"
 #include "d3d/occlusion.h"
 #include "d3d/pipeline_cache.h"
 #include "d3d/smaa_shader.h"
@@ -63,454 +64,13 @@ constexpr uint32_t kSrvCount = 3 * 32768;
 constexpr uint32_t kSamplerCount = 2048;
 constexpr uint32_t kRtvCount = 1024;
 constexpr uint32_t kDsvCount = 256;
-constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
-// HDR10 output: back buffers in PQ over BT.2020; SDR white and peak in nits when Windows can't tell
-constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before PQ
 constexpr int kOutFrame = 0;
 constexpr int kOutPanel = 1;
 constexpr int kOutTargets = 2;
-constexpr float kDefaultPaperNits = 200.0f;
-constexpr float kDefaultPeakNits = 1000.0f;
-constexpr float kMaxPeakNits = 4000.0f;  // brighter is a display without calibration reporting PQ's 10000
-constexpr float kSdrWhiteUnit = 0.08f;  // Windows' SDR white level: 1000 is 80 nits
-// longest a frame missing draws still on the build threads keeps the last whole frame on screen instead
-constexpr auto kHoldMax = std::chrono::milliseconds(50);
 
-// perf diagnostic: where a frame's time goes, logged once a second with diag::Perf
-using PerfClock = std::chrono::steady_clock;
-double PerfMs(PerfClock::time_point t) {
-    return std::chrono::duration<double, std::milli>(PerfClock::now() - t).count();
-}
-struct Perf {
-    // milliseconds
-    double draw = 0;
-    double assemble = 0;
-    double bind = 0;
-    double sig = 0;
-    double texup = 0;
-    double compile = 0;
-    double clear = 0;
-    double copy = 0;
-    double present = 0;
-    double wait = 0;
-    double swap = 0;
-    double sync = 0;
-    // counts and bytes
-    uint64_t draws = 0;
-    uint64_t verts = 0;
-    uint64_t upload = 0;
-    uint64_t overflow = 0;
-    uint64_t sigs = 0;
-    uint64_t sig_bytes = 0;
-    uint64_t texups = 0;
-    uint64_t texup_bytes = 0;
-    uint64_t newtex = 0;
-    uint64_t targets = 0;
-    uint64_t rtups = 0;
-    uint64_t shrinks = 0;
-    uint64_t syncs = 0;
-    uint64_t psos = 0;
-    uint64_t shaders = 0;
-    uint64_t raw = 0;
-    uint64_t lates = 0;
-};
-Perf g_perf;
-struct PerfScope {
-    double& acc;
-    bool on = diag::Perf();
-    PerfClock::time_point t = on ? PerfClock::now() : PerfClock::time_point{};
-    ~PerfScope() {
-        if (on) acc += PerfMs(t);
-    }
-};
-
-// F3 captures only with diag::CaptureDir set
-bool CaptureOn() {
-    if (diag::CaptureDir().empty()) LOG_FIRST(1, "capture: set XBE_CAPTURE_DIR");
-    return !diag::CaptureDir().empty();
-}
-
-const char* kBlitHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 colour[3]; };
-Texture2D img : register(t0);
-Texture2D lut : register(t1);
-SamplerState ls : register(s0);
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = uvrect.xy + t * uvrect.zw;
-    return o;
-}
-float4 psmain(O i) : SV_Target {
-    float4 c = 0;
-    int n = max((int)opts.z, 1);
-    float2 px = fwidth(i.uv);
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
-    c /= n * n;
-    c.rgb *= opts.w;
-    if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
-    // colour[0].w: the rows hold a colour matrix, applied to linear colour
-    if (colour[0].w > 0) {
-        float3x3 m = float3x3(colour[0].xyz, colour[1].xyz, colour[2].xyz);
-        c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
-    }
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
-}
-)";
-
-// HDR10 output: the frame with the panel over it, its highlights stretched towards the display's peak
-const char* kHdrHlsl = R"(
-cbuffer P : register(b1) { float4 p0; float4 p1; };
-Texture2D frame : register(t0);
-Texture2D ui : register(t1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = t;
-    return o;
-}
-static const float3 kLum = float3(0.2126, 0.7152, 0.0722);
-static const float3x3 k709To2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956};
-// gamma 2.2 as SDR monitors show it; sRGB's linear toe lifts the darks
-float3 to_linear(float3 c) {
-    return pow(c, 2.2);
-}
-// inverse Reinhard on luminance so hues keep: the brighter, the more it gains, white reaches most
-float3 expand(float3 c, float most) {
-    return c / (1 - dot(c, kLum) * (1 - 1 / most));
-}
-float3 pq(float3 nits) {
-    float3 y = pow(saturate(nits / 10000), 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
-}
-// p0: SDR white nits, peak nits
-float4 hdr10(O i) : SV_Target {
-    int3 px = int3(i.p.xy, 0);
-    float3 f = min(expand(to_linear(frame.Load(px).rgb), max(p0.y / p0.x, 1)) * p0.x, p0.y);
-    float4 u = ui.Load(px);
-    float3 panel = to_linear(u.a > 0 ? u.rgb / u.a : 0) * p0.x;
-    return float4(pq(mul(k709To2020, lerp(f, panel, u.a))), 1);
-}
-)";
-
-const char* kSmaaConfig = R"(
-cbuffer P : register(b1) { float4 metrics; };
-#define SMAA_RT_METRICS metrics
-#define SMAA_CUSTOM_SL
-#define SMAA_THRESHOLD 0.05
-#define SMAA_MAX_SEARCH_STEPS 16
-#define SMAA_MAX_SEARCH_STEPS_DIAG 8
-#define SMAA_CORNER_ROUNDING 25
-SamplerState LinearSampler : register(s0);
-SamplerState PointSampler : register(s1);
-#define SMAATexture2D(tex) Texture2D tex
-#define SMAATexturePass2D(tex) tex
-#define SMAASampleLevelZero(tex, coord) tex.SampleLevel(LinearSampler, coord, 0)
-#define SMAASampleLevelZeroPoint(tex, coord) tex.SampleLevel(PointSampler, coord, 0)
-#define SMAASampleLevelZeroOffset(tex, coord, offset) tex.SampleLevel(LinearSampler, coord, 0, offset)
-#define SMAASample(tex, coord) tex.Sample(LinearSampler, coord)
-#define SMAASamplePoint(tex, coord) tex.Sample(PointSampler, coord)
-#define SMAASampleOffset(tex, coord, offset) tex.Sample(LinearSampler, coord, offset)
-#define SMAAGather(tex, coord) tex.Gather(LinearSampler, coord, 0)
-#define SMAA_FLATTEN [flatten]
-#define SMAA_BRANCH [branch]
-)";
-
-// after kSmaaHlsl: edges from the frame's luma, blend weights from edges, area and search, then the frame blended
-const char* kSmaaPasses = R"(
-Texture2D tex0 : register(t0);
-Texture2D tex1 : register(t1);
-Texture2D tex2 : register(t2);
-struct SmaaEdgeV { float4 p : SV_Position; float2 uv : TEXCOORD0; float4 o[3] : TEXCOORD1; };
-struct SmaaWeightV { float4 p : SV_Position; float2 uv : TEXCOORD0; float2 pix : TEXCOORD1; float4 o[3] : TEXCOORD2; };
-struct SmaaBlendV { float4 p : SV_Position; float2 uv : TEXCOORD0; float4 o : TEXCOORD1; };
-float4 corner(uint id, out float2 uv) {
-    uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-SmaaEdgeV vs_edges(uint id : SV_VertexID) {
-    SmaaEdgeV o;
-    o.p = corner(id, o.uv);
-    SMAAEdgeDetectionVS(o.uv, o.o);
-    return o;
-}
-SmaaWeightV vs_weights(uint id : SV_VertexID) {
-    SmaaWeightV o;
-    o.p = corner(id, o.uv);
-    SMAABlendingWeightCalculationVS(o.uv, o.pix, o.o);
-    return o;
-}
-SmaaBlendV vs_blend(uint id : SV_VertexID) {
-    SmaaBlendV o;
-    o.p = corner(id, o.uv);
-    SMAANeighborhoodBlendingVS(o.uv, o.o);
-    return o;
-}
-float4 smaa_edges(SmaaEdgeV i) : SV_Target { return float4(SMAALumaEdgeDetectionPS(i.uv, i.o, tex0), 0, 0); }
-float4 smaa_weights(SmaaWeightV i) : SV_Target { return SMAABlendingWeightCalculationPS(i.uv, i.pix, i.o, tex0, tex1, tex2, 0); }
-float4 smaa_blend(SmaaBlendV i) : SV_Target { return SMAANeighborhoodBlendingPS(i.uv, i.o, tex0, tex1); }
-)";
 constexpr int kSmaaTargets = 3;
 
-// the output showing monitor mon, false when no adapter has it
-bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
-    ComPtr<IDXGIAdapter1> adapter;
-    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
-        ComPtr<IDXGIOutput> output;
-        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
-            ComPtr<IDXGIOutput6> output6;
-            if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc))) continue;
-            if (desc.Monitor == mon) return true;
-        }
-    }
-    return false;
-}
-
-// Windows' SDR content brightness on monitor mon, in nits
-float SdrWhiteNits(HMONITOR mon) {
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    UINT32 path_count = 0;
-    UINT32 mode_count = 0;
-    if (!GetMonitorInfoW(mon, &info)) return kDefaultPaperNits;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
-        return kDefaultPaperNits;
-    }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-    LONG queried = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(),
-                                      nullptr);
-    if (queried != ERROR_SUCCESS) return kDefaultPaperNits;
-    for (UINT32 i = 0; i < path_count; i++) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        source.header.size = sizeof(source);
-        source.header.adapterId = paths[i].sourceInfo.adapterId;
-        source.header.id = paths[i].sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
-        if (std::wcscmp(source.viewGdiDeviceName, info.szDevice) != 0) continue;
-        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
-        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
-        white.header.size = sizeof(white);
-        white.header.adapterId = paths[i].targetInfo.adapterId;
-        white.header.id = paths[i].targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) break;
-        return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
-    }
-    return kDefaultPaperNits;
-}
-
-const char* kDepthHlsl = R"(
-#ifdef MS
-Texture2DMS<float> img : register(t0);
-#else
-Texture2D<float> img : register(t0);
-#endif
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float psmain(O i) : SV_Depth {
-#ifdef MS
-    uint w, h, n;
-    img.GetDimensions(w, h, n);
-    return img.Load(int2(i.uv * float2(w, h)), 0);
-#else
-    return img.SampleLevel(ps, i.uv, 0);
-#endif
-}
-)";
-
-const char* kClearHlsl = R"(
-cbuffer B : register(b1) { float4 colour; };
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 t = float2((id << 1) & 2, id & 2);
-    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float4 psmain() : SV_Target { return colour; }
-)";
-
-// from the scene's depth: occlusion pass, then a blur across and one down that multiplies it into the colour.
-// The sky writes no depth and stays at the clear: a pixel's samples there span less than one pixel and it stays lit
-const char* kAoHlsl = R"(
-cbuffer A : register(b1) { float4 proj; float4 zp; float4 vp; float4 opt; float4 fog; float4 fogcolor; };
-// stencil bit 7: a blended or alpha tested surface wrote the depth last, it counts as the far plane like the sky.
-// Bit 6: a character, left unoccluded itself but still occluding what is behind it
-#ifdef MS
-Texture2DMS<float> depth : register(t0);
-Texture2DMS<uint2> stencil : register(t2);
-float Raw(int2 p) { return stencil.Load(p, 0).g & 0x80 ? 1 : depth.Load(p, 0); }
-bool Character(float2 px) { return stencil.Load(int2(px), 0).g & 0x40; }
-#else
-Texture2D<float> depth : register(t0);
-Texture2D<uint2> stencil : register(t2);
-float Raw(int2 p) { return stencil.Load(int3(p, 0)).g & 0x80 ? 1 : depth.Load(int3(p, 0)); }
-bool Character(float2 px) { return stencil.Load(int3(px, 0)).g & 0x40; }
-#endif
-Texture2D<float2> ao : register(t1);
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 t = float2((id << 1) & 2, id & 2);
-    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-// view space position of a pixel. proj: 1 / scale xy, centre xy; zp: z = x / (depth - y); vp: viewport in pixels
-float3 View(float2 px) {
-    int2 p = clamp(int2(px), int2(vp.xy), int2(vp.xy + vp.zw) - 1);
-    float z = zp.x / (Raw(p) - zp.y);
-    float2 ndc = (p + 0.5 - vp.xy) / vp.zw * float2(2, -2) + float2(-1, 1);
-    return float3((ndc - proj.zw) * proj.xy * z, z);
-}
-// normal from the nearer neighbour each way: no bend over depth edges
-float3 Normal(float2 pos, float3 c) {
-    float3 l = View(pos - float2(1, 0));
-    float3 r = View(pos + float2(1, 0));
-    float3 u = View(pos - float2(0, 1));
-    float3 d = View(pos + float2(0, 1));
-    float3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
-    float3 dy = abs(d.z - c.z) < abs(c.z - u.z) ? d - c : c - u;
-    return normalize(cross(dx, dy));
-}
-static const float kDither[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-// opt: world radius, most pixels it may span; out: occlusion, view z
-float2 occlusion(float4 pos : SV_Position) : SV_Target {
-    float3 c = View(pos.xy);
-    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
-    float span = max(rad.x, rad.y);
-    if (span < 1 || Character(pos.xy)) return float2(1, c.z);
-    float3 n = Normal(pos.xy, c);
-    float k = min(1, opt.y / span);
-    float R = opt.x * k;
-    int2 cell = int2(pos.xy) & 3;
-    float turn = kDither[cell.y * 4 + cell.x] * (6.2831853 / 16);
-    float a = 0;
-    for (int i = 0; i < 16; i++) {
-        float f = (i + 0.5) / 16;
-        float t = i * 2.3999632 + turn;
-        float3 v = (View(pos.xy + float2(cos(t), sin(t)) * rad * (k * f)) - c) / R;
-        float vv = dot(v, v);
-        float w = max(1 - vv, 0);
-        a += w * w * w * max((dot(v, n) - 0.05) / (vv + 0.01), 0);
-    }
-    return float2(max(1 - a * 0.25, 0), c.z);
-}
-static const float kHalfPi = 1.5707963;
-// GTAO (Jimenez 2016) at XeGTAO's high preset: 3 slices, 3 steps a side, squared step spread, falloff over the outer
-// 61.5% of the radius, power 2.2. Per slice the highest horizon each side, the visible arc between integrated against
-// the normal projected into the slice
-float2 gtao(float4 pos : SV_Position) : SV_Target {
-    float3 c = View(pos.xy);
-    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
-    float span = max(rad.x, rad.y);
-    if (span < 1 || Character(pos.xy)) return float2(1, c.z);
-    float3 n = Normal(pos.xy, c);
-    float3 v = normalize(-c);
-    float k = min(1, opt.y / span);
-    float R = opt.x * k;
-    int2 cell = int2(pos.xy) & 3;
-    float slice_noise = kDither[cell.y * 4 + cell.x] / 16;
-    float step_noise = kDither[cell.x * 4 + cell.y] / 16;
-    float vis = 0;
-    for (int s = 0; s < 3; s++) {
-        float phi = (s + slice_noise) * (kHalfPi * 2 / 3);
-        float3 dir = float3(cos(phi), sin(phi), 0);
-        // in pixels; screen y runs down, view y up
-        float2 omega = float2(dir.x, -dir.y) * rad * k;
-        float3 ortho = dir - dot(dir, v) * v;
-        float3 axis = normalize(cross(ortho, v));
-        float3 pn = n - axis * dot(n, axis);
-        float pn_len = max(length(pn), 1e-4);
-        float cos_n = saturate(dot(pn, v) / pn_len);
-        float an = sign(dot(ortho, pn)) * acos(cos_n);
-        // x: the +omega side, y: the -omega side; lowest is flat along the slice's tangent
-        float2 low = float2(cos(an + kHalfPi), cos(an - kHalfPi));
-        float2 hc = low;
-        for (int j = 0; j < 3; j++) {
-            float f = (j + step_noise) / 3;
-            // at least 1.3 pixels out, off the centre pixel
-            float2 off = omega * (f * f + 1.3 / length(omega));
-            float3 d0 = View(pos.xy + off) - c;
-            float3 d1 = View(pos.xy - off) - c;
-            float2 len = max(float2(length(d0), length(d1)), 1e-4);
-            float2 w = saturate((R - len) / (R * 0.615));
-            float2 sc = float2(dot(d0, v), dot(d1, v)) / len;
-            hc = max(hc, lerp(low, sc, w));
-        }
-        float h0 = an + clamp(-acos(hc.y) - an, -kHalfPi, kHalfPi);
-        float h1 = an + clamp(acos(hc.x) - an, -kHalfPi, kHalfPi);
-        float sin_n = sin(an);
-        float arc0 = (cos_n + 2 * h0 * sin_n - cos(2 * h0 - an)) / 4;
-        float arc1 = (cos_n + 2 * h1 * sin_n - cos(2 * h1 - an)) / 4;
-        vis += pn_len * (arc0 + arc1);
-    }
-    return float2(pow(saturate(vis / 3), 2.2), c.z);
-}
-// opt.zw: step; 5 taps average the 4 pixel dither, depth edges left out
-float Smooth(float2 pos, out float z) {
-    int2 p = int2(pos);
-    int2 lo = int2(vp.xy);
-    int2 hi = int2(vp.xy + vp.zw) - 1;
-    z = ao.Load(int3(p, 0)).y;
-    float sum = 0;
-    float n = 0;
-    for (int i = -2; i <= 2; i++) {
-        float2 s = ao.Load(int3(clamp(p + i * int2(opt.zw), lo, hi), 0));
-        float w = (abs(i) == 2 ? 0.5 : 1) * saturate(2 - abs(s.y - z) / (z * 0.02));
-        sum += s.x * w;
-        n += w;
-    }
-    return sum / n;
-}
-float2 occlusion_blur(float4 pos : SV_Position) : SV_Target {
-    float z;
-    float a = Smooth(pos.xy, z);
-    return float2(a, z);
-}
-// the fog is already drawn: only the scene share under it is occluded, blended as colour * a + rgb
-float4 occlusion_apply(float4 pos : SV_Position) : SV_Target {
-    float z;
-    float a = Smooth(pos.xy, z);
-    float fogged = min(saturate(fog.x * z + fog.y), fog.z);
-    return float4(fogcolor.rgb * fogged * (1 - a), a);
-}
-)";
 constexpr int kAoTargets = 2;
-constexpr int kAoConstants = 24;  // kAoHlsl's b1
-constexpr DXGI_FORMAT kAoFormat = DXGI_FORMAT_R16G16_FLOAT;
-constexpr float kAoRadius = 0.8f;    // world units, the engine's are metres
-constexpr float kAoMaxSpan = 0.15f;  // of the view's height, the most one pixel's samples may cover
-
-// the viewport in target pixels
-D3D12_RECT ViewRect(const Viewport& v, const Target& t) {
-    float sc = float(t.w) / t.gw;
-    D3D12_RECT r;
-    r.left = std::clamp<LONG>(LONG(v.x * sc), 0, t.w);
-    r.top = std::clamp<LONG>(LONG(v.y * sc), 0, t.h);
-    r.right = std::clamp<LONG>(LONG((v.x + v.w) * sc), 0, t.w);
-    r.bottom = std::clamp<LONG>(LONG((v.y + v.h) * sc), 0, t.h);
-    return r;
-}
-
-// b1 of kAoHlsl: proj, zp with the viewport's depth range, vp, opt (its step written per pass), fog, fog colour
-void OcclusionConstants(const Viewport& v, const D3D12_RECT& r, const float p[4 * kOcclusionRects],
-                        float c[kAoConstants]) {
-    float zr = v.max_z - v.min_z;
-    float w = float(r.right - r.left);
-    float h = float(r.bottom - r.top);
-    const float out[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, v.min_z + p[5] * zr, 0, 0,
-                                     float(r.left), float(r.top), w, h, kAoRadius, kAoMaxSpan * h, 0, 0,
-                                     p[8], p[9], p[10], 0, p[12], p[13], p[14], 0};
-    std::memcpy(c, out, sizeof(out));
-}
 
 // dst = dst * src.a + src; the alpha the game's blends read stays
 void OcclusionBlend(D3D12_RENDER_TARGET_BLEND_DESC& b) {
@@ -523,27 +83,7 @@ void OcclusionBlend(D3D12_RENDER_TARGET_BLEND_DESC& b) {
     b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 }
 
-float Bits(uint32_t v) {
-    float f;
-    std::memcpy(&f, &v, 4);
-    return f;
-}
-
-void Color(uint32_t argb, float* o) {
-    o[0] = ((argb >> 16) & 255) / 255.0f;
-    o[1] = ((argb >> 8) & 255) / 255.0f;
-    o[2] = (argb & 255) / 255.0f;
-    o[3] = (argb >> 24) / 255.0f;
-}
-
 // D3DBLEND, the console uses GL values
-constexpr uint32_t kBlendDestColor = 0x306;  // D3DBLEND_DESTCOLOR
-constexpr uint32_t kBlendConstantAlpha = 0x8003;
-constexpr uint32_t kBlendInvConstantAlpha = 0x8004;
-
-// D3DBLEND constant alpha weighs every channel by the blend colour's alpha
-bool UsesConstantAlpha(uint32_t blend) { return blend == kBlendConstantAlpha || blend == kBlendInvConstantAlpha; }
-
 D3D12_BLEND Blend(uint32_t v, bool alpha) {
     switch (v) {
         case 0: return D3D12_BLEND_ZERO;
@@ -574,11 +114,7 @@ D3D12_BLEND_OP BlendOp(uint32_t v) {
     }
 }
 
-// D3DCMP_NEVER 0x200 to D3DCMP_ALWAYS 0x207, D3D12's order from 1
-D3D12_COMPARISON_FUNC Cmp(uint32_t v) {
-    uint32_t n = v >= 0x200 && v <= 0x207 ? v - 0x200 : 7;
-    return D3D12_COMPARISON_FUNC(n + 1);
-}
+D3D12_COMPARISON_FUNC Cmp(uint32_t v) { return D3D12_COMPARISON_FUNC(CmpFunc(v)); }
 
 // D3DSTENCILOP, GL values
 D3D12_STENCIL_OP StencilOp(uint32_t v) {
@@ -603,25 +139,6 @@ D3D12_TEXTURE_ADDRESS_MODE Address(uint32_t v) {
         default: return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     }
 }
-
-DXGI_FORMAT HostFormat(Host h) {
-    switch (h) {
-        case Host::BC1: return DXGI_FORMAT_BC1_UNORM;
-        case Host::BC2: return DXGI_FORMAT_BC2_UNORM;
-        case Host::BC3: return DXGI_FORMAT_BC3_UNORM;
-        case Host::R32F: return DXGI_FORMAT_R32_FLOAT;
-        default: return DXGI_FORMAT_B8G8R8A8_UNORM;
-    }
-}
-
-constexpr uint32_t kFmtD16 = 0x2C;     // D3DFMT_D16
-constexpr uint32_t kFmtLinD16 = 0x30;  // D3DFMT_LIN_D16
-
-// TexInfo::shadow of a depth texture
-uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format == kFmtLinD16 ? 2 : 1; }
-
-// bytes per row of a 32 bit surface in guest memory, rounded to 64
-uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
 // rows of a texture upload start D3D12_TEXTURE_DATA_PITCH_ALIGNMENT apart
 uint32_t UploadPitch(uint32_t row_bytes) { return (row_bytes + 255) & ~255u; }
@@ -651,48 +168,7 @@ D3D12_RESOURCE_DESC Texture2DDesc(DXGI_FORMAT fmt, uint64_t w, uint32_t h) {
     return td;
 }
 
-// MemSig hashes a surface up to kSigWholeMax bytes whole, a bigger one as evenly spaced samples
-constexpr uint32_t kSigWholeMax = 65536;
-constexpr uint32_t kSigSamples = 64;
-constexpr uint32_t kSigSampleBytes = 64;
-
-uint64_t MemSig(uint32_t data, uint32_t total) {
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
-    uint64_t sig = Hash(&total, sizeof(total));
-    g_perf.sigs++;
-    g_perf.sig_bytes += total <= kSigWholeMax ? total : kSigSamples * kSigSampleBytes;
-    if (total <= kSigWholeMax) return Hash(p, total, sig);
-    for (uint32_t i = 0; i < kSigSamples; i++) {
-        const uint8_t* sample = p + uint64_t(total - kSigSampleBytes) * i / (kSigSamples - 1);
-        sig = Hash(sample, kSigSampleBytes, sig);
-    }
-    return sig;
-}
-
 uint32_t Ms(const Target& t) { return t.res->GetDesc().SampleDesc.Count; }
-
-// MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
-bool Changed(const Target& t) {
-    if (t.drawn || t.read.empty()) return false;
-    uint32_t row = t.gw * 4;
-    uint32_t pitch = GuestPitch(t.gw);
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
-    for (uint32_t y = 0; y < t.gh; y++) {
-        if (std::memcmp(p + size_t(y) * pitch, &t.read[size_t(y) * row], row)) return true;
-    }
-    return false;
-}
-
-// a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
-bool LatchCpuWrite(Target& t) {
-    uint64_t e = DirtyEpoch(t.data);
-    if (e <= t.epoch) return false;
-    t.epoch = e;
-    uint64_t sig = MemSig(t.data, t.bytes);
-    if (sig == t.sig && !Changed(t)) return false;
-    t.sig = sig;
-    return true;
-}
 
 struct Tex {
     ComPtr<ID3D12Resource> res;
@@ -708,39 +184,6 @@ struct Tex {
     uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
 };
 
-struct PsoKey {
-    uint64_t vs;
-    uint64_t ps;
-    uint32_t regs;
-    uint32_t topo;
-    uint32_t has_rt;
-    uint32_t has_ds;
-    uint32_t elements[16];  // per register: DXGI format, buffer << 8, offset << 16
-    uint32_t blend;
-    uint32_t src;
-    uint32_t dst;
-    uint32_t op;
-    uint32_t wmask;
-    uint32_t zen;
-    uint32_t zwrite;
-    uint32_t zfunc;
-    uint32_t sten;
-    uint32_t sfunc;
-    uint32_t smask;
-    uint32_t swmask;
-    uint32_t sfail;
-    uint32_t szfail;
-    uint32_t spass;
-    uint32_t cull;
-    uint32_t ccw;
-    uint32_t fill;
-    int32_t zbias;
-    float zslope;
-    uint32_t rtfmt;
-    uint32_t msaa;     // samples of a multisampled target, 0 without
-    uint32_t ao_mark;  // the stencil holds ambient occlusion's mark, not the game's state
-};
-
 // a pipeline as the key file keeps it: the key and its shaders' source checks, which find their bytecode on disk
 struct WarmKey {
     PsoKey key;
@@ -749,16 +192,10 @@ struct WarmKey {
 };
 static_assert(sizeof(WarmKey) == sizeof(PsoKey) + 16);
 
-// Blit's settings past the source and its rectangle
-struct BlitOptions {
-    bool gamma = false;       // through the gamma lookup
-    bool alpha = false;       // the source's alpha, else 1
-    uint32_t taps = 1;        // n x n box filter per pixel
-    float mul = 1;            // colour scale
-    DXGI_FORMAT rtv = kBgra;  // the target's format
-    bool over = false;        // premultiplied over the target, which keeps its alpha
-    uint32_t samples = 1;     // the target's
-    const float* colour = nullptr;  // 3x3 colour matrix by rows, nullptr leaves colours alone
+// a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
+struct DrawTextures : StageInfo {
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv[4];
+    ID3D12Resource* res[4];
 };
 
 // Shrink's settings past the source and the size
@@ -770,54 +207,12 @@ struct ShrinkOptions {
     float mul = 1;
 };
 
-// a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
-// TexInfo flag bit 0, an extension's bit, free while none is installed
-constexpr uint8_t kTexAtlasClamp = 1;
-
-// stage 0 of a kTexAtlasClamp draw sampled again inside the bounds UploadConstants puts in ext
-struct AtlasHooks final : ShaderHooks {
-    std::string Fetched(const TexInfo& t, int i) const override {
-        if (i != 0 || !(t.flags & kTexAtlasClamp)) return {};
-        return "t0 = tex0.Sample(smp0, clamp(tc0.xy / tc0.w, ext.xy, ext.zw) + texsize[0].zw);\n";
-    }
-};
-const AtlasHooks kAtlasHooks;
-
-struct DrawTextures {
-    TexInfo info[4];
-    D3D12_SHADER_RESOURCE_VIEW_DESC sv[4];
-    ID3D12Resource* res[4];
-    bool rt[4] = {};            // stage samples a render target
-    float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
-    float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
-    float atlas[4] = {};        // kTexAtlasClamp: stage 0's sample bounds, u and v low then high
-};
-
 // the last draw's texture views and their slots, reused by a draw with the same views in the same frame
 struct ViewTable {
     ID3D12Resource* res[4] = {};
     D3D12_SHADER_RESOURCE_VIEW_DESC sv[4] = {};
     uint32_t slot = 0;
     uint64_t frame = UINT64_MAX;
-};
-
-// a draw's shaders: what they are made from, their cache keys and their source hashes
-struct DrawShaders {
-    bool prog = false;  // a vertex program, else the fixed function pipeline
-    bool quad = false;
-    bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
-    bool overlay = false;  // a transformed pass over geometry drawn before: OverlayHlsl and ApplyOverlayBias
-    FixedKey fk;
-    uint64_t vkey = 0;
-    uint64_t vh = 0;
-    uint64_t pkey = 0;
-    uint64_t ph = 0;
-};
-
-// the render target's console size in pixels, or the depth buffer's without one
-struct GuestExtent {
-    uint32_t w;
-    uint32_t h;
 };
 
 class D3D12Backend final : public Backend, public Context {
@@ -921,9 +316,6 @@ private:
     bool BindTargets(const State& s);
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
-    void ApplyAtlasClamp(const State& s, const Assembled& a, DrawTextures& stages);
-    void SpreadScopeMask(Assembled& a);
-    void ClampScopeMask(const State& s, DrawTextures& stages);
     ID3D12Resource* BindTexture(const State& s, int stage, DrawTextures& stages);
     ID3D12Resource* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                       DrawTextures& stages);
@@ -939,10 +331,8 @@ private:
     void ReleasePackTextures();
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
-    void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     bool MarksOcclusion(const PsoKey& k) const;
     uint32_t OcclusionMark(const State& s, const PsoKey& k) const;
-    void ApplyOverlayBias(const DrawShaders& sh, PsoKey& k) const;
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, bool wait);
     void TakeBuilt();
     void DeliverBuilt(uint64_t h, ComPtr<ID3D12PipelineState> pso);
@@ -954,19 +344,9 @@ private:
     void FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d);
     float PointScale() const;  // host pixels per console pixel of the bound target
-    float RenderTargetShift(const State& s, const DrawShaders& sh) const;
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c);
-    void FillTextureConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c);
-    void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages, DrawConstants& c);
-    void CaptureDraw(const State& s, uint32_t prim, uint32_t count, const PsoKey& k, const DrawConstants& c,
-                     const DrawTextures& stages);
     void CaptureTextures(const State& s, const DrawTextures& stages);
-    void EndDrawCapture(const State& s, const Assembled& a, uint32_t count, const DrawConstants& c);
-    void CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c);
-    void CaptureRawInputs(const Assembled& a);
-    void CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk);
-    void CaptureShader(const char* kind, uint64_t key, const std::string& src);
     void SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages);
     bool SameViews(const DrawTextures& stages) const;
     uint32_t EnsureStageSamplers(const State& s, const DrawTextures& stages, bool clamp);
@@ -974,11 +354,6 @@ private:
     void SetBlendFactorStencilRef(const State& s, const PsoKey& k);
     void DrawGeometry(const Assembled& a);
     void UploadVertexBuffers(const Assembled& a);
-    // shaders by source hash: Register keeps the source, EnsureShaderCode finds the bytecode on disk or compiles it;
-    // with compile false it only looks, and sets pending where the compiler is needed. Compile does both and sets hash
-    uint64_t Register(std::string src, const char* entry, const char* profile);
-    ID3DBlob* EnsureShaderCode(uint64_t hash, bool compile, bool& pending);
-    ID3DBlob* Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash);
     // Blit's pipeline
     ID3D12PipelineState* EnsureBlitPipeline(DXGI_FORMAT rtv, bool over, uint32_t samples);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC FullScreenPipelineDesc(ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rtv) const;
@@ -994,7 +369,6 @@ private:
     void LoadSettings();
     // Present, in call order, each callee right after its caller; DrawFrame runs those down to RenderUi
     void FinishCapture(const Surface& front);
-    void StartCapture();
     void UpdateHdrDisplay();
     void ResizeSwap();
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
@@ -1002,13 +376,6 @@ private:
     void DrawFrame(Target* t, uint32_t bi);
     ID3D12Resource* PrepareShownFrame(Target* t);
     ID3D12Resource* Smaa(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
-    struct SmaaLookup {
-        DXGI_FORMAT fmt;
-        uint32_t w;
-        uint32_t h;
-        uint32_t bpp;  // bytes per texel
-        const uint8_t* data;
-    };
     bool EnsureSmaaLookups();
     bool CreateLookupTexture(ComPtr<ID3D12Resource>& r, const SmaaLookup& l);
     bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
@@ -1144,17 +511,7 @@ private:
     std::vector<uint32_t> free_rtv_;
     std::vector<uint32_t> free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
-    struct Source {
-        std::string text;
-        std::string entry;
-        std::string profile;
-        ComPtr<ID3DBlob> code;
-        uint64_t check = 0;  // the second source hash the disk cache keeps
-        uint8_t state = 0;   // 0 source only, 1 compiling, 2 done (no code: it failed)
-    };
-    std::unordered_map<uint64_t, Source> shaders_;  // build threads too, under shader_lock_
-    std::mutex shader_lock_;
-    std::condition_variable shader_done_;
+    ShaderStore shaders_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
     // async shaders: a pipeline that needs a compiler is built on the build threads, its draws skipped until it is back
@@ -1180,13 +537,7 @@ private:
     uint64_t ao_frame_ = 0;  // presents_ plus one when the pass last ran, 0 before it ever did
     bool characters_ = false;  // draws between the game's character marks
     Extension* ext_ = nullptr;
-    // one frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
-    FILE* cap_ = nullptr;
-    std::filesystem::path cap_dir_;
-    uint32_t cap_i_ = 0;
-    uint32_t cap_rt_ = 0;
-    std::unordered_set<uint32_t> cap_seen_;
-    std::unordered_set<uint64_t> cap_sh_;
+    CaptureLog cap_;
     struct CapTex {
         ComPtr<ID3D12Resource> res;
         DXGI_FORMAT fmt;
@@ -1258,7 +609,7 @@ private:
 };
 
 bool D3D12Backend::Init(uint32_t width, uint32_t height) {
-    if (!g_shader_hooks) g_shader_hooks = &kAtlasHooks;
+    InstallAtlasHooks();
     guest_w_ = width;
     guest_h_ = height;
     HWND hwnd = static_cast<HWND>(app::Window());
@@ -1580,11 +931,6 @@ bool D3D12Backend::CreateTargetView(Target& t) {
     return true;
 }
 
-// targets_ key of a surface's colour or depth target
-uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
-
-constexpr uint64_t kOtherSizeKey = 1ull << 33;  // above the address and depth bits
-
 // a surface not the main buffer's size keeps a target apart from that size's at the same address
 uint64_t D3D12Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const {
     uint64_t key = TargetMapKey(data, depth);
@@ -1699,7 +1045,7 @@ bool D3D12Backend::DepthCopy(const State& s) {
     D3D12_RESOURCE_STATES* st;
     ID3D12Resource* from = Flat(src, st);
     if (!from) return false;
-    if (cap_) fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, src.data, dst.data);
+    if (cap_.file) fprintf(cap_.file, "%04u depth copy %08X to %08X\n", cap_.i++, src.data, dst.data);
     Transition(from, *st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (!DepthPass(from, 1, Cpu(dsv_heap_.Get(), dst.view, dsv_inc_), dst.w, dst.h, Ms(dst))) return false;
@@ -1713,9 +1059,8 @@ ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline(bool ms, uint32_t sam
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
     std::string hlsl = std::string(ms ? "#define MS\n" : "") + kDepthHlsl;
-    uint64_t hash;
-    ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", hash);
-    ID3DBlob* ps = Compile(hlsl, "psmain", "ps_5_0", hash);
+    ID3DBlob* vs = shaders_.Compile(hlsl, "vs", "vs_5_0");
+    ID3DBlob* ps = shaders_.Compile(hlsl, "psmain", "ps_5_0");
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = root_.Get();
@@ -1754,24 +1099,6 @@ bool D3D12Backend::DepthPass(ID3D12Resource* src, uint32_t src_samples, D3D12_CP
     DrawFullScreen(pso, cb.gpu, slot);
     bound_rt_ = bound_ds_ = nullptr;
     return true;
-}
-
-// the pixels the CPU changed since the last Sync, opaque, the rest 0; t.read takes them
-std::vector<uint8_t> LatchCpuChanges(Target& t) {
-    std::vector<uint8_t> px(t.read.size(), 0);
-    uint32_t guest_pitch = GuestPitch(t.gw);
-    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
-    for (uint32_t y = 0; y < t.gh; y++) {
-        for (uint32_t x = 0; x < t.gw; x++) {
-            const uint8_t* c = guest + size_t(y) * guest_pitch + x * 4;
-            size_t i = (size_t(y) * t.gw + x) * 4;
-            if (!std::memcmp(c, &t.read[i], 4)) continue;
-            std::memcpy(&t.read[i], c, 4);
-            std::memcpy(&px[i], c, 3);
-            px[i + 3] = 255;
-        }
-    }
-    return px;
 }
 
 // BGRA pixels into a new w x h texture, left as a shader resource
@@ -1887,79 +1214,6 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over, o.samples), cb.gpu, slot, si);
 }
 
-constexpr uint64_t kSourceCheck = 0x007F0002C0FFEE11ull;  // seed of the second source hash the disk cache keeps
-
-ComPtr<ID3DBlob> CompileHlsl(const std::string& src, const std::string& entry, const std::string& profile,
-                             uint64_t hash, uint64_t check) {
-    ComPtr<ID3DBlob> code;
-    ComPtr<ID3DBlob> err;
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry.c_str(), profile.c_str(),
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
-    if (FAILED(hr)) {
-        LOGE("d3d12: %s compile failed: %s", profile.c_str(),
-             err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
-        LOGE("%s", src.c_str());
-        return nullptr;
-    }
-    cache::AddShader(hash, check, code.Get());
-    return code;
-}
-
-uint64_t D3D12Backend::Register(std::string src, const char* entry, const char* profile) {
-    // one source can hold several entry points
-    uint64_t profile_seed = Hash(profile, std::strlen(profile));
-    uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
-    uint64_t hash = Hash(src.data(), src.size(), entry_seed);
-    std::lock_guard lock(shader_lock_);
-    auto [it, fresh] = shaders_.try_emplace(hash);
-    if (fresh) {
-        it->second.check = Hash(src.data(), src.size(), kSourceCheck);
-        it->second.text = std::move(src);
-        it->second.entry = entry;
-        it->second.profile = profile;
-    }
-    return hash;
-}
-
-ID3DBlob* D3D12Backend::EnsureShaderCode(uint64_t hash, bool compile, bool& pending) {
-    std::unique_lock lock(shader_lock_);
-    Source& s = shaders_[hash];
-    if (s.state == 0) {
-        s.code = cache::FindShader(hash, s.check);
-        if (s.code) {
-            s.state = 2;
-            s.text = {};
-        }
-    }
-    while (s.state == 1) {
-        if (!compile) {
-            pending = true;
-            return nullptr;
-        }
-        shader_done_.wait(lock);
-    }
-    if (s.state == 2) return s.code.Get();
-    if (!compile) {
-        pending = true;
-        return nullptr;
-    }
-    s.state = 1;
-    std::string text = std::move(s.text);
-    lock.unlock();
-    ComPtr<ID3DBlob> code = CompileHlsl(text, s.entry, s.profile, hash, s.check);
-    lock.lock();
-    s.code = std::move(code);
-    s.state = 2;
-    shader_done_.notify_all();
-    return s.code.Get();
-}
-
-ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
-    hash = Register(src, entry, profile);
-    bool pending = false;
-    return EnsureShaderCode(hash, true, pending);
-}
-
 // a full screen pass's pipeline: solid, no culling, one target, writing all channels; callers set the blend
 D3D12_GRAPHICS_PIPELINE_STATE_DESC D3D12Backend::FullScreenPipelineDesc(ID3DBlob* vs, ID3DBlob* ps,
                                                                         DXGI_FORMAT rtv) const {
@@ -1983,9 +1237,8 @@ ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over
     uint64_t key = uint64_t(rtv) | uint64_t(over) << 32 | uint64_t(samples) << 40;
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(kBlitHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kBlitHlsl, "psmain", "ps_5_0", h);
+    ID3DBlob* vs = shaders_.Compile(kBlitHlsl, "vs", "vs_5_0");
+    ID3DBlob* ps = shaders_.Compile(kBlitHlsl, "psmain", "ps_5_0");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
     if (over) {
         auto& blend = d.BlendState.RenderTarget[0];
@@ -2011,10 +1264,8 @@ ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const ch
     uint64_t key = Hash(vs_entry, std::strlen(vs_entry), entry_seed);
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t hv;
-    uint64_t hp;
-    ID3DBlob* vs = Compile(hlsl, vs_entry, "vs_5_0", hv);
-    ID3DBlob* ps = Compile(hlsl, entry, "ps_5_0", hp);
+    ID3DBlob* vs = shaders_.Compile(hlsl, vs_entry, "vs_5_0");
+    ID3DBlob* ps = shaders_.Compile(hlsl, entry, "ps_5_0");
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
     if (blend >= 0) {
@@ -2133,9 +1384,6 @@ D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType(uint32_t topo) {
     }
 }
 
-constexpr uint32_t kFillWireframe = 0x1B01;  // D3DFILL_WIREFRAME
-constexpr uint32_t kCullCw = 0x900;          // D3DCULL_CW
-
 void FillDepthStencilDesc(const PsoKey& k, D3D12_DEPTH_STENCIL_DESC& ds) {
     ds.DepthEnable = k.zen;
     ds.DepthWriteMask = k.zwrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -2180,8 +1428,7 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
 
 // a point is drawn as its whole console pixel by a geometry shader, solid, front facing and never culled
 void D3D12Backend::ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
-    uint64_t hash;
-    ID3DBlob* gs = Compile(PointHlsl(), "main", "gs_5_0", hash);
+    ID3DBlob* gs = shaders_.Compile(PointHlsl(), "main", "gs_5_0");
     if (!gs) return;
     d.GS = {gs->GetBufferPointer(), gs->GetBufferSize()};
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -2193,13 +1440,6 @@ float D3D12Backend::PointScale() const {
     const Target* t = bound_rt_ ? bound_rt_ : bound_ds_;
     if (!t || !t->gw) return 1;
     return float(t->w) / float(t->gw);
-}
-
-// the XDK's screen space offset puts the console's positions half a pixel right and down of the host's, unless a
-// program writes them without c-37; render target reads move back that far (TexUv)
-float D3D12Backend::RenderTargetShift(const State& s, const DrawShaders& sh) const {
-    bool offset = !sh.prog || ReadsViewportOffset(s.vs->program);
-    return offset ? -0.5f * PointScale() : 0.0f;
 }
 
 void D3D12Backend::TakeBuilt() {
@@ -2220,12 +1460,7 @@ void D3D12Backend::DeliverBuilt(uint64_t h, ComPtr<ID3D12PipelineState> pso) {
 }
 
 void D3D12Backend::RememberPipeline(const PsoKey& k) {
-    WarmKey w{k, 0, 0};
-    {
-        std::lock_guard lock(shader_lock_);
-        w.vs_check = shaders_[k.vs].check;
-        w.ps_check = shaders_[k.ps].check;
-    }
+    WarmKey w{k, shaders_.Check(k.vs), shaders_.Check(k.ps)};
     cache::AddPipelineKey(&w, sizeof(w));
 }
 
@@ -2255,7 +1490,7 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, bool wait) {
     uint64_t h = Hash(&k, sizeof(k));
     auto it = psos_.find(h);
     if (it != psos_.end()) return it->second.Get();
-    bool async = async_ && !cap_ && !wait;
+    bool async = async_ && !cap_.file && !wait;
     if (async && building_.count(h)) {
         skipped_frame_ = true;
         return nullptr;
@@ -2263,8 +1498,8 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, bool wait) {
     PerfScope perf_compile{g_perf.compile};
     g_perf.psos++;
     bool pending = false;
-    ID3DBlob* vs = EnsureShaderCode(k.vs, !async, pending);
-    ID3DBlob* ps = EnsureShaderCode(k.ps, !async, pending);
+    ID3DBlob* vs = shaders_.EnsureCode(k.vs, !async, pending);
+    ID3DBlob* ps = shaders_.EnsureCode(k.ps, !async, pending);
     ComPtr<ID3D12PipelineState> pso;
     if (!pending && vs && ps) pso = CreatePipeline(k, h, vs, ps, !async, pending);
     if (pending) {
@@ -2273,8 +1508,8 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, bool wait) {
         // ahead of the warm up: this one is missing from the frame now
         cache::Post([this, k, h] {
             bool unused = false;
-            ID3DBlob* vs = EnsureShaderCode(k.vs, true, unused);
-            ID3DBlob* ps = EnsureShaderCode(k.ps, true, unused);
+            ID3DBlob* vs = shaders_.EnsureCode(k.vs, true, unused);
+            ID3DBlob* ps = shaders_.EnsureCode(k.ps, true, unused);
             ComPtr<ID3D12PipelineState> pso;
             if (vs && ps) pso = CreatePipeline(k, h, vs, ps, true, unused);
             if (pso) RememberPipeline(k);
@@ -2324,14 +1559,6 @@ ComPtr<ID3D12PipelineState> D3D12Backend::CreatePipeline(const PsoKey& k, uint64
     if (!pso) pending = true;
     return pso;
 }
-
-TexKind TextureKind(const TextureDesc& d) {
-    if (d.cube) return kTexCube;
-    if (d.depth > 1) return kTex3D;
-    return kTex2D;
-}
-
-constexpr float kUpscaledMin = 1.01f;  // host texels per console texel past rounding: the target is upscaled
 
 ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                                 DrawTextures& stages) {
@@ -2469,28 +1696,6 @@ void FillTextureView(const Tex& tx, const TextureDesc& d, D3D12_SHADER_RESOURCE_
     }
 }
 
-// a P8 texture's palette: its colours, their address (part of the texture's key) and their hash, all 0 without one
-struct StagePalette {
-    uint32_t colours[256] = {};
-    uint32_t va = 0;
-    uint64_t hash = 0;
-};
-
-// a P8 texture is decoded with the stage's palette: 256 colours, fewer by the size code in the top two bits
-void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette) {
-    constexpr uint32_t kFmtP8 = 0x0B;          // D3DFMT_P8
-    constexpr uint32_t kPaletteCommon = 0;     // D3DPalette: Common, its top two bits the size code
-    constexpr uint32_t kPaletteData = 4;       // D3DPalette: Data, physical address of the colours
-    constexpr uint32_t kPaletteSizeShift = 30;
-    if (d.format != kFmtP8 || !s.palettes[size_t(stage)]) return;
-    uint32_t header = s.palettes[size_t(stage)];
-    palette.va = mem::VirtualFromPhysical(kernel::R32(header + kPaletteData));
-    uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
-    size_t bytes = (std::size(palette.colours) >> size_code) * sizeof(uint32_t);
-    std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
-    palette.hash = Hash(palette.colours, sizeof(palette.colours));
-}
-
 // a texture in guest memory: made again when its layout changed, uploaded again when its bytes did
 ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                                DrawTextures& stages) {
@@ -2611,13 +1816,6 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
-// D3DTEXF: 1 point, 2 linear, 3 anisotropic
-constexpr uint32_t kTexfLinear = 2;
-constexpr uint32_t kTexfAnisotropic = 3;
-// D3DTADDRESS values the samplers test
-constexpr uint32_t kTaddressWrap = 1;
-constexpr uint32_t kTaddressClamp = 3;
-
 D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, uint32_t aniso) {
     D3D12_SAMPLER_DESC sd = {};
     const auto& t = s.tss[size_t(i)];
@@ -2674,141 +1872,6 @@ uint32_t D3D12Backend::EnsureStageSamplers(const State& s, const DrawTextures& s
     return base;
 }
 
-uint32_t SimpleState(const State& s, uint32_t method) {
-    return s.simple[method >> 2];
-}
-
-constexpr uint32_t kQuadVertices = 6;  // a quad drawn as two triangles
-
-// D3DCMP_LESSEQUAL
-constexpr uint32_t kZFuncLessEqual = 0x203;
-
-// depth tested LESSEQUAL with no depth write: a pass laid over geometry drawn before, such as the shadow projection
-bool OverlayPass(const State& s) {
-    bool zwrite = SimpleState(s, kMZWriteEnable) != 0;
-    return s.rs[kRsZEnable] && !zwrite && SimpleState(s, kMZFunc) == kZFuncLessEqual;
-}
-
-DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) {
-    DrawShaders sh;
-    // a shader made from a declaration alone (no program) is the fixed function pipeline on those inputs
-    sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    // up to a quad with no depth test: it may be a pass over the whole target, see QuadHlsl; points never are
-    bool points = a.topology == Topology::Points;
-    sh.quad = count <= kQuadVertices && !s.rs[kRsZEnable] && !points;
-    sh.fixed_transform = !sh.prog && !a.pretransformed;
-    sh.overlay = (sh.prog || sh.fixed_transform) && OverlayPass(s);
-    if (!sh.prog) sh.fk = MakeFixedKey(s);
-    return sh;
-}
-
-// the program's hash is cached in the guest shader object
-void EnsureProgramHash(const State& s) {
-    if (!s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
-}
-
-// vertex shader cache key salts
-constexpr uint64_t kDeclarationSalt = 0x10000;    // fixed function seed, above the 16 bit register mask
-constexpr uint64_t kPretransformedSalt = 0x5A5A;  // screen space fixed function vertices, apart from untransformed
-constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadHlsl variant, apart from the plain shader
-constexpr uint64_t kOverlaySalt = 0x3C3C0000;     // the OverlayHlsl variant
-
-uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
-    uint64_t seed = sh.prog ? s.vs->hash ^ a.regs : Hash(&s.vs_handle, 4, a.regs | kDeclarationSalt);
-    uint64_t vkey = Hash(&a.decode, 8, seed);
-    if (!sh.prog && a.pretransformed) vkey ^= kPretransformedSalt;
-    if (sh.quad) vkey ^= kQuadSalt;
-    if (sh.overlay) vkey ^= kOverlaySalt;
-    if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
-    return vkey;
-}
-
-// world units of view depth an overlay pass is pulled toward the camera by (1/256): positions from different
-// transforms round apart by up to 3e-4 of them near the camera, past what the 16 unit depth bias covers there
-constexpr const char* kOverlayPull = "0.00390625";
-
-// moves z by (1 - z) * pull / w, a pull along view depth: it grows near the camera as the rounding gap does,
-// while x, y and w stay as they were
-std::string OverlayHlsl(std::string s) {
-    auto pull = [&](const char* at, const std::string& v) {
-        size_t p = s.find(at);
-        if (p == std::string::npos) return;
-        std::string pulled = "(" + v + ".w - " + v + ".z) / " + v + ".w * " + kOverlayPull;
-        s.insert(p, "    if (" + v + ".w > 0) " + v + ".z -= " + pulled + ";\n");
-    };
-    pull("    o.pos = q;\n", "q");
-    return s;
-}
-
-// fixed function clip position: the world times the view projection row by row, as a program's dp4 chain runs
-constexpr const char* kFixedClip = "    float4 cp = mul(ip, wvp);\n";
-constexpr const char* kProgramClip = R"(    precise float4 cp = mac_mul(ip.xxxx, wvp[0]);
-    cp = mac_mul(ip.yyyy, wvp[1]) + cp;
-    cp = mac_mul(ip.zzzz, wvp[2]) + cp;
-    cp = mac_mul(ip.wwww, wvp[3]) + cp;
-)";
-
-// to the screen through c-38 and c-37 as the library's program epilogue does, then the vertex program epilogue
-constexpr const char* kFixedScreen = R"(    // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
-    float2 sp = (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy;
-    if (surf.w == 0 && abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
-    if (surf.w == 0 && abs(sp.y - (surf.y - 0.5)) < 1e-3) cp.y = -cp.w;
-    o.pos = cp;
-)";
-constexpr const char* kProgramScreen = R"(    precise float4 rw = ilu_rcc(cp.w);
-    oPos.xyz = mac_mul(cp.xyzz, c[58].xyzz).xyz;
-    oPos.xyz = (mac_mul(oPos.xyzz, rw.xxxx) + c[59].xyzz).xyz;
-    oPos.w = cp.w;
-    precise float4 p = oPos;
-    p.w = magclamp(p.w);
-    precise float4 q;
-    if (surf.w == 0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;
-    if (surf.w == 0 && abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;
-    q.x = p.x * 2 / surf.x - 1;
-    q.y = 1 - p.y * 2 / surf.y;
-    q.z = p.z * surf.z;
-    q.xyz *= p.w;
-    q.w = p.w;
-    o.pos = q;
-)";
-
-// fog took the depth after the viewport's z range
-constexpr const char* kFixedFog = "    o.fogamt = fogfactor(abs(cp.z));\n";
-constexpr const char* kProgramFog = "    o.fogamt = fogfactor(abs((cp.z * c[58].z + cp.w * c[59].z) * surf.z));\n";
-
-// The shadow projection programs redraw the fixed function world with LESSEQUAL and no depth write. Their view
-// projection (c4 to c7) is the game's view times its projection, summed in the order MatMul sums, and the world is
-// identity, so a fixed function position computed as a program computes it lands on the same depth bit for bit
-std::string ProgramPositionHlsl(std::string s) {
-    bool applied = true;
-    auto swap = [&](const char* from, const char* to) {
-        size_t p = s.find(from);
-        if (p == std::string::npos) {
-            applied = false;
-            return;
-        }
-        s.replace(p, std::strlen(from), to);
-    };
-    swap(kFixedClip, kProgramClip);
-    swap(kFixedScreen, kProgramScreen);
-    swap(kFixedFog, kProgramFog);
-    static bool reported = false;
-    if (!applied && !reported) {
-        reported = true;
-        LOGE("d3d12: the fixed function position no longer matches ProgramPositionHlsl");
-    }
-    return s;
-}
-
-std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
-    std::string src = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode)
-                              : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
-    if (sh.fixed_transform) src = ProgramPositionHlsl(std::move(src));
-    if (sh.quad) return QuadHlsl(std::move(src));
-    if (sh.overlay) return OverlayHlsl(std::move(src));
-    return src;
-}
-
 // sets sh.vh, registering the shader's source on a miss; EnsurePipeline compiles it
 void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
     auto vit = shader_src_.find(sh.vkey);
@@ -2817,7 +1880,7 @@ void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawSh
         return;
     }
     g_perf.shaders++;
-    sh.vh = Register(VertexHlsl(s, a, sh), "main", "vs_5_0");
+    sh.vh = shaders_.Register(VertexHlsl(s, a, sh), "main", "vs_5_0");
     shader_src_[sh.vkey] = sh.vh;
 }
 
@@ -2835,8 +1898,6 @@ bool D3D12Backend::BindStageTexturesAndTargets(const State& s, DrawTextures& sta
     return true;
 }
 
-constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
-
 // sets sh.ph, registering the shader's source on a miss; EnsurePipeline compiles it
 void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
     // pixel shaders share the map with vertex shaders, the salt keeps their keys apart
@@ -2846,110 +1907,13 @@ void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         return;
     }
     g_perf.shaders++;
-    sh.ph = Register(PixelHlsl(pk), "main", "ps_5_0");
+    sh.ph = shaders_.Register(PixelHlsl(pk), "main", "ps_5_0");
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
 }
-
-void KeyBlend(const State& s, PsoKey& k) {
-    k.blend = SimpleState(s, kMBlendEnable) != 0;
-    if (k.blend) {
-        k.src = SimpleState(s, kMSrcBlend);
-        k.dst = SimpleState(s, kMDestBlend);
-        k.op = SimpleState(s, kMBlendOp);
-    }
-    uint32_t cw = SimpleState(s, kMColorWriteEnable);
-    // console ARGB bytes to D3D12 RGBA bits
-    k.wmask = ((cw >> 16) & 1) | ((cw >> 8) & 1) << 1 | (cw & 1) << 2 | ((cw >> 24) & 1) << 3;
-}
-
-constexpr float kDepth24Max = 16777215.0f;  // 2^24 minus 1: a 24 bit depth buffer's units per 1.0
-
-// stencil bit 7 marks a blended or alpha tested surface for the occlusion pass, bit 6 a character; the game never
-// tests stencil
-constexpr uint32_t kAoStencilBit = 0x80;
-constexpr uint32_t kAoCharacterBit = 0x40;
-constexpr uint32_t kStencilAlways = 0x207;    // D3DCMP_ALWAYS
-constexpr uint32_t kStencilKeep = 0x1E00;     // D3DSTENCILOP_KEEP
-constexpr uint32_t kStencilReplace = 0x1E01;  // D3DSTENCILOP_REPLACE
-constexpr uint32_t kAlphaKillEnable = 4;      // D3DTALPHAKILL_ENABLE
 
 bool D3D12Backend::MarksOcclusion(const PsoKey& k) const {
     if (ao_frame_ == 0 || ao_frame_ != presents_ || k.sten || !k.zen || !k.zwrite) return false;
     return bound_ds_ && bound_ds_->gw == guest_w_ && bound_ds_->gh == guest_h_;
-}
-
-void KeyOcclusionMark(PsoKey& k) {
-    k.ao_mark = 1;
-    k.sten = 1;
-    k.sfunc = kStencilAlways;
-    k.swmask = kAoStencilBit | kAoCharacterBit;
-    k.sfail = kStencilKeep;
-    k.szfail = kStencilKeep;
-    k.spass = kStencilReplace;
-}
-
-// The game blends and alpha tests its whole world, so only a texture that carries alpha makes a surface see through
-bool AlphaTexture(const State& s) {
-    constexpr uint32_t kAlphaFormats[] = {0x02, 0x04, 0x06, 0x0B, 0x10, 0x12, 0x19, 0x1D};  // ARGB, P8, A8
-    TextureDesc d;
-    if (!s.textures[0] || !Describe(s.textures[0], d)) return false;
-    Host host = Format(d.format).host;
-    if (host == Host::BC2 || host == Host::BC3) return true;
-    return std::find(std::begin(kAlphaFormats), std::end(kAlphaFormats), d.format) != std::end(kAlphaFormats);
-}
-
-bool Translucent(const State& s, const PsoKey& k) {
-    for (int i = 0; i < 4; i++) {
-        if (s.textures[i] && s.tss[size_t(i)][kTssAlphaKill] == kAlphaKillEnable) return true;
-    }
-    bool see_through = k.blend || SimpleState(s, kMAlphaTestEnable);
-    return see_through && AlphaTexture(s);
-}
-
-// pulls an overlay pass toward the camera: 16 units of a 24 bit depth buffer, a quarter of the depth slope
-constexpr int32_t kOverlayBias = -16;
-constexpr float kOverlaySlope = -0.25f;
-
-// A vertex program pass laid over geometry drawn before (the shadow projection redraws the fixed function world
-// with LESSEQUAL and no depth write). The console runs both through one transform unit with the same matrix, so
-// the depths match bit for bit, as ProgramPositionHlsl makes them here for the identity world. Passes over geometry
-// placed another way still round apart and lose rows of pixels to the depth test, which flickers as the camera
-// moves, so they keep a small bias toward the camera and OverlayHlsl's pull near it.
-void D3D12Backend::ApplyOverlayBias(const DrawShaders& sh, PsoKey& k) const {
-    if (!sh.overlay || k.zbias || k.zslope) return;
-    k.zbias = kOverlayBias;
-    k.zslope = kOverlaySlope;
-}
-
-void D3D12Backend::KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k) {
-    k.zen = s.rs[kRsZEnable] != 0;
-    if (k.zen) {
-        k.zwrite = SimpleState(s, kMZWriteEnable) != 0;
-        k.zfunc = SimpleState(s, kMZFunc);
-    }
-    k.sten = s.rs[kRsStencilEnable] != 0;
-    if (k.sten) {
-        k.sfunc = SimpleState(s, kMStencilFunc);
-        k.smask = SimpleState(s, kMStencilMask) & 0xFF;
-        k.swmask = SimpleState(s, kMStencilWriteMask) & 0xFF;
-        k.sfail = s.rs[kRsStencilFail];
-        k.szfail = SimpleState(s, kMStencilZFail);
-        k.spass = SimpleState(s, kMStencilPass);
-    }
-    if (MarksOcclusion(k)) KeyOcclusionMark(k);
-    // polygon offset: bias in depth buffer units, the target is always 24 bit; the slope is per console pixel,
-    // and an upscaled target's pixels are smaller
-    if (a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
-        k.zbias = int32_t(std::lround(Bits(SimpleState(s, kMDepthOffset)) * kDepth24Max / s.zscale));
-        k.zslope = Bits(SimpleState(s, kMSlopeScale)) * (bound_ds_ ? float(bound_ds_->w) / bound_ds_->gw : 1.0f);
-    }
-}
-
-void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
-    uint32_t cull = s.rs[kRsCullMode];
-    k.cull = cull != 0 && a.topology == Topology::Triangles;
-    k.ccw = cull == kCullCw;  // culling clockwise leaves counter clockwise as the front
-    k.fill = s.rs[kRsFillMode];
 }
 
 void D3D12Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k) {
@@ -2970,196 +1934,11 @@ void D3D12Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
     uint32_t samples = Ms(bound_rt_ ? *bound_rt_ : *bound_ds_);
     k.msaa = samples > 1 ? samples : 0;
     KeyBlend(s, k);
-    if (k.has_ds) KeyDepthStencil(s, a, k);
+    if (k.has_ds) {
+        KeyDepthStencil(s, a, float(bound_ds_->w) / bound_ds_->gw, k);
+        if (MarksOcclusion(k)) KeyOcclusionMark(k);
+    }
     KeyRasterizer(s, a, k);
-}
-
-// alpha test off: compare always, in Cmp() minus 1 terms like the enabled test
-constexpr float kAlphaTestAlways = float(D3D12_COMPARISON_FUNC_ALWAYS - 1);
-
-// D3DRS_FOGTABLEMODE values
-constexpr uint32_t kFogTableNone = 0;
-constexpr float kFogTableLinear = 3.0f;
-
-// table mode none under a vertex program: oFog is the blend factor, passed on as linear fog from 1 to 0
-void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
-    if (!s.rs[kRsFogEnable]) return;
-    if (vertex_program && s.rs[kRsFogTableMode] == kFogTableNone) {
-        c.fog[0] = 1.0f;
-        c.fog[1] = 0.0f;
-        c.fog[2] = 0.0f;
-        c.fog[3] = kFogTableLinear;
-        return;
-    }
-    c.fog[0] = Bits(s.rs[kRsFogStart]);
-    c.fog[1] = Bits(s.rs[kRsFogEnd]);
-    c.fog[2] = Bits(s.rs[kRsFogDensity]);
-    c.fog[3] = float(s.rs[kRsFogTableMode]);
-}
-
-void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c) {
-    c.surf[0] = float(size.w);
-    c.surf[1] = float(size.h);
-    c.surf[2] = 1.0f / s.zscale;
-    Color(s.rs[kRsFogColor], c.fog_color);
-    c.misc[0] = float(SimpleState(s, kMAlphaRef) & 0xFF);
-    c.misc[1] = SimpleState(s, kMAlphaTestEnable) ? float(Cmp(SimpleState(s, kMAlphaFunc)) - 1) : kAlphaTestAlways;
-    c.misc[2] = float(Cmp(s.rs[kRsShadowFunc]) - 1);
-    c.misc[3] = s.rs[kRsSpecularEnable] ? 1.0f : 0.0f;
-}
-
-void FillCombinerConstants(const State& s, DrawConstants& c) {
-    for (int i = 0; i < 8; i++) {
-        Color(SimpleState(s, kMPsConstant0 + i * 4), c.pc[i * 2]);
-        Color(SimpleState(s, kMPsConstant1 + i * 4), c.pc[i * 2 + 1]);
-    }
-    Color(SimpleState(s, kMPsFinalConstant0), c.pc[16]);
-    Color(SimpleState(s, kMPsFinalConstant1), c.pc[17]);
-    Color(s.rs[kRsTextureFactor], c.tfactor);
-}
-
-constexpr float kGlowBoxTexels = 3.0f;  // console texels across the box each wide tap averages
-
-void D3D12Backend::FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages, DrawConstants& c) {
-    c.texsize[i][0] = float(d.width);
-    c.texsize[i][1] = float(d.height);
-    if (!stages.rt[i]) return;
-    float k = stages.k[i];
-    // a 3 console texel box per tap keeps the console chain's glow width and brightness
-    if (stages.wide[i] > 0) {
-        float n = std::ceil(kGlowBoxTexels * stages.wide[i] * 0.5f);
-        c.spread[i][0] = kGlowBoxTexels / (n * float(d.width) * k);
-        c.spread[i][1] = kGlowBoxTexels / (n * float(d.height) * k);
-        c.spread[i][2] = n;
-    }
-}
-
-void D3D12Backend::FillTextureConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages,
-                                        DrawConstants& c) {
-    for (int i = 0; i < 4; i++) {
-        TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
-        if (stages.rt[i]) c.rtshift[i] = RenderTargetShift(s, sh);
-        const auto& t = s.tss[size_t(i)];
-        c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
-        c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
-        c.bump[i][2] = Bits(t[kTssBumpEnvMat10]);
-        c.bump[i][3] = Bits(t[kTssBumpEnvMat11]);
-        c.bumpl[i][0] = Bits(t[kTssBumpEnvLScale]);
-        c.bumpl[i][1] = Bits(t[kTssBumpEnvLOffset]);
-    }
-}
-
-// sums left to right as the game's own multiply 0x3FE670 does, see ProgramPositionHlsl
-void MatMul(const float* x, const float* y, float* o) {
-    for (int r = 0; r < 4; r++) {
-        for (int col = 0; col < 4; col++) {
-            o[r * 4 + col] = x[r * 4] * y[col] + x[r * 4 + 1] * y[4 + col] + x[r * 4 + 2] * y[8 + col] +
-                             x[r * 4 + 3] * y[12 + col];
-        }
-    }
-}
-
-// HLSL mul(row vector, matrix) with column major packing wants the transpose
-void Transpose(const float* m, float* o) {
-    for (int r = 0; r < 4; r++) {
-        for (int col = 0; col < 4; col++) o[col * 4 + r] = m[r * 4 + col];
-    }
-}
-
-void InverseTranspose3x3(const float* wv, float* n) {
-    float det = wv[0] * (wv[5] * wv[10] - wv[6] * wv[9]) - wv[1] * (wv[4] * wv[10] - wv[6] * wv[8]) +
-                wv[2] * (wv[4] * wv[9] - wv[5] * wv[8]);
-    float id = det != 0 ? 1.0f / det : 0.0f;
-    for (int r = 0; r < 3; r++) {
-        for (int col = 0; col < 3; col++) {
-            int r1 = (r + 1) % 3;
-            int r2 = (r + 2) % 3;
-            int c1 = (col + 1) % 3;
-            int c2 = (col + 2) % 3;
-            n[r * 4 + col] = (wv[r1 * 4 + c1] * wv[r2 * 4 + c2] - wv[r1 * 4 + c2] * wv[r2 * 4 + c1]) * id;
-        }
-    }
-}
-
-// D3DTRANSFORMSTATETYPE indices into s.transforms
-constexpr size_t kTsView = 2;
-constexpr size_t kTsProjection = 3;
-constexpr size_t kTsTexture0 = 16;
-constexpr size_t kTsWorld = 256;
-
-// world, view, projection; ProgramPositionHlsl takes it to the viewport
-void FillTransformConstants(const State& s, DrawConstants& c) {
-    float wv[16];
-    float wvp[16];
-    MatMul(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
-    MatMul(wv, s.transforms[kTsProjection].data(), wvp);
-    Transpose(wvp, c.wvp);
-    Transpose(wv, c.wv);
-    // normals take the inverse transpose of the upper 3x3
-    float n[16] = {};
-    InverseTranspose3x3(wv, n);
-    Transpose(n, c.wvn);
-    for (int t = 0; t < 4; t++) Transpose(s.transforms[kTsTexture0 + size_t(t)].data(), c.tm[t]);
-}
-
-// D3DLIGHT8 as floats: Type, Diffuse[4], Specular[4], Ambient[4], Position[3], Direction[3], Range, Falloff,
-// Attenuation0 to 2, Theta, Phi
-constexpr int kLightFloats = 26;
-constexpr int kLightDiffuse = 1;
-constexpr int kLightSpecular = 5;
-constexpr int kLightAmbient = 9;
-constexpr int kLightPosition = 13;
-constexpr int kLightDirection = 16;
-constexpr int kLightRange = 19;
-constexpr int kLightFalloff = 20;
-constexpr int kLightAttenuation0 = 21;
-constexpr int kLightAttenuation1 = 22;
-constexpr int kLightAttenuation2 = 23;
-constexpr int kLightTheta = 24;
-constexpr int kLightPhi = 25;
-
-void LightToView(const std::array<uint32_t, kLightFloats>& l, const float* vm, float (&o)[7][4]) {
-    float f[kLightFloats];
-    std::memcpy(f, l.data(), sizeof(f));
-    for (int j = 0; j < 4; j++) {
-        o[0][j] = f[kLightDiffuse + j];
-        o[1][j] = f[kLightSpecular + j];
-        o[2][j] = f[kLightAmbient + j];
-    }
-    const float* pos = f + kLightPosition;
-    const float* dir = f + kLightDirection;
-    for (int j = 0; j < 3; j++) {
-        o[3][j] = pos[0] * vm[j] + pos[1] * vm[4 + j] + pos[2] * vm[8 + j] + vm[12 + j];
-        o[4][j] = dir[0] * vm[j] + dir[1] * vm[4 + j] + dir[2] * vm[8 + j];
-    }
-    o[3][3] = f[kLightRange];
-    o[4][3] = f[kLightFalloff];
-    o[5][0] = f[kLightAttenuation0];
-    o[5][1] = f[kLightAttenuation1];
-    o[5][2] = f[kLightAttenuation2];
-    o[6][0] = std::cos(f[kLightTheta] * 0.5f);
-    o[6][1] = std::cos(f[kLightPhi] * 0.5f);
-}
-
-void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
-    std::memcpy(c.mat, s.material.data(), sizeof(float) * 16);
-    c.mat[4][0] = s.material[16];
-    Color(s.rs[kRsAmbient], c.amb);
-    // lights to view space
-    const float* vm = s.transforms[kTsView].data();
-    for (int i = 0; i < 8; i++) {
-        if (!((fk.types >> (i * 2)) & 3)) continue;
-        LightToView(s.lights[size_t(i)], vm, c.lt[i]);
-    }
-}
-
-// A fading model draws with constant alpha, which ignores its textures' alpha: cut out parts (the dinner jacket's
-// flower) would show their transparent texels black, so texels under half alpha are left out instead
-void CutFadeCoverage(DrawConstants& c) {
-    constexpr float kHalfAlpha = 127.0f;
-    c.misc[0] = kHalfAlpha;
-    c.misc[1] = float(D3D12_COMPARISON_FUNC_GREATER - 1);
 }
 
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
@@ -3175,7 +1954,9 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillCombinerConstants(s, c);
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
     if (stages.info[0].flags & kTexAtlasClamp) std::memcpy(c.ext, stages.atlas, sizeof(c.ext));
-    FillTextureConstants(s, sh, stages, c);
+    bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
+    float rt_shift = reads_target ? RenderTargetShift(s, sh, PointScale()) : 0.0f;
+    FillTextureConstants(s, stages, rt_shift, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, c);
         FillLightConstants(s, sh.fk, c);
@@ -3194,275 +1975,18 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
         TextureDesc d;
         if (!s.textures[size_t(i)] || !Describe(s.textures[size_t(i)], d)) continue;
         bool tg = TargetAt(d.data, Format(d.format).depth) != targets_.end();
-        fprintf(cap_, " | t%d %08X fmt %X %ux%u%s%s", i, d.data, d.format, d.width, d.height, tg ? " target" : "",
+        fprintf(cap_.file, " | t%d %08X fmt %X %ux%u%s%s", i, d.data, d.format, d.width, d.height, tg ? " target" : "",
                 res ? "" : " unbound");
-        if (res && !tg && stages.info[i].kind == kTex2D && cap_seen_.insert(d.data).second) {
+        if (res && !tg && stages.info[i].kind == kTex2D && cap_.seen.insert(d.data).second) {
             cap_tex_.push_back({res, stages.sv[i].Format, d.data, d.width, d.height});
         }
     }
-}
-
-// s.vsc holds the 192 vertex shader constants in hardware order: D3D register + 96
-constexpr int kVsConstants = 192;
-constexpr int kVsConstantBias = 96;
-
-void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c) {
-    fprintf(cap_, "\n     verts");
-    uint32_t n = 0;
-    for (int r = 0; r < 16; r++) n += (a.regs >> r) & 1;
-    for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / (n * 4) : 0); v++) {
-        fprintf(cap_, " [");
-        for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
-        fprintf(cap_, " ]");
-    }
-    if (a.vertices.empty()) CaptureRawInputs(a);
-    for (int r = 0; r < kVsConstants; r++) {
-        const auto& v = s.vsc[r];
-        if (v[0] || v[1] || v[2] || v[3]) {
-            fprintf(cap_, "\n     c%d %g %g %g %g", r - kVsConstantBias, v[0], v[1], v[2], v[3]);
-        }
-    }
-    fprintf(cap_, "\n     pc");
-    for (size_t r = 0; r < std::size(c.pc); r++) {
-        fprintf(cap_, " (%.3f %.3f %.3f %.3f)", c.pc[r][0], c.pc[r][1], c.pc[r][2], c.pc[r][3]);
-    }
-}
-
-// the draw's line: its state, then its textures
-void D3D12Backend::CaptureDraw(const State& s, uint32_t prim, uint32_t count, const PsoKey& k, const DrawConstants& c,
-                               const DrawTextures& stages) {
-    fprintf(cap_,
-            "%04u draw rt %08X ds %08X prim %u count %u vs %08X ps %08X blend %u %X %X zen %u %X zwrite %u "
-            "zbias %d %.2f cull %u cw %X c0 %.3f %.3f %.3f %.3f",
-            cap_i_++, s.rt.data, bound_ds_ ? s.zs.data : 0, prim, count, s.vs_handle, s.ps ? s.ps->handle : 0, k.blend,
-            k.src, k.dst, k.zen, k.zfunc, k.zwrite, k.zbias, k.zslope, k.cull, k.wmask, c.pc[0][0], c.pc[0][1],
-            c.pc[0][2], c.pc[0][3]);
-    fprintf(cap_, " fog %.0f %g %g %.3f %.3f %.3f", c.fog[3], c.fog[0], c.fog[1], c.fog_color[0], c.fog_color[1],
-            c.fog_color[2]);
-    CaptureTextures(s, stages);
-}
-
-// floats in a DXGI vertex format, 0 for any other
-uint32_t FloatCount(uint8_t format) {
-    switch (format) {
-        case DXGI_FORMAT_R32_FLOAT: return 1;
-        case DXGI_FORMAT_R32G32_FLOAT: return 2;
-        case DXGI_FORMAT_R32G32B32_FLOAT: return 3;
-        case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4;
-        default: return 0;
-    }
-}
-
-// a draw read straight from the title's buffers: the float inputs of its first vertices, by register
-void D3D12Backend::CaptureRawInputs(const Assembled& a) {
-    uint32_t shown = std::min<uint32_t>(a.vertex_count, kQuadVertices);
-    for (int r = 0; r < 16; r++) {
-        const VertexElement& e = a.elements[size_t(r)];
-        uint32_t floats = FloatCount(e.format);
-        if (!(a.regs >> r & 1) || !floats) continue;
-        const VertexBuffer& vb = a.buffers[e.buffer];
-        if (!vb.src || !vb.stride) continue;
-        fprintf(cap_, "\n     v%d", r);
-        for (uint32_t v = 0; v < shown; v++) {
-            uint64_t at = uint64_t(v) * vb.stride + e.offset;
-            if (at + floats * 4 > vb.bytes) break;
-            float x[4];
-            std::memcpy(x, vb.src + at, floats * 4);
-            fprintf(cap_, " [");
-            for (uint32_t k = 0; k < floats; k++) fprintf(cap_, " %g", x[k]);
-            fprintf(cap_, " ]");
-        }
-    }
-}
-
-// small draws: their inputs and constants; then ends the draw's line
-void D3D12Backend::EndDrawCapture(const State& s, const Assembled& a, uint32_t count, const DrawConstants& c) {
-    if (count <= kQuadVertices) CaptureInputs(s, a, c);
-    fputc('\n', cap_);
-}
-
-// each shader once, as translated
-void D3D12Backend::CaptureShader(const char* kind, uint64_t key, const std::string& src) {
-    if (!cap_sh_.insert(key).second) return;
-    char name[48];
-    snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
-    if (FILE* f = _wfopen((cap_dir_ / name).c_str(), L"w")) {
-        fwrite(src.data(), 1, src.size(), f);
-        fclose(f);
-    }
-    fprintf(cap_, "     %s\n", name);
-}
-
-void D3D12Backend::CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk) {
-    CaptureShader("vs", sh.vkey, VertexHlsl(s, a, sh));
-    CaptureShader("ps", sh.pkey, PixelHlsl(pk));
 }
 
 D3D12_SRV_DIMENSION NullViewDimension(uint8_t kind) {
     if (kind == kTexCube) return D3D12_SRV_DIMENSION_TEXTURECUBE;
     if (kind == kTex3D) return D3D12_SRV_DIMENSION_TEXTURE3D;
     return D3D12_SRV_DIMENSION_TEXTURE2D;
-}
-
-// The sniper scope's mask: a quad in screen positions over the whole 640x480 screen, its program passes v0 and v9
-// through (the library's own 2D quads read texture coordinates from register 2). On widescreen its u is spread about
-// the middle, so the circle keeps its shape and the clamped black edge fills the sides
-constexpr int kPositionReg = 0;
-constexpr int kMaskTexcoordReg = 9;
-constexpr int kIm2DTexcoordReg = 2;
-constexpr uint32_t kQuadCorners = 4;
-constexpr float kScreenWidth = 640;
-constexpr float kScreenHeight = 480;
-
-// the mask reads 0..1; the glow and flash passes over the screen read render targets in pixels
-bool UnitCoordinates(const Assembled& a, int reg) {
-    const VertexElement& e = a.elements[size_t(reg)];
-    const VertexBuffer& vb = a.buffers[e.buffer];
-    if (FloatCount(e.format) < 2 || !vb.src || !vb.stride) return false;
-    if (uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-    for (uint32_t v = 0; v < a.vertex_count; v++) {
-        float uv[2];
-        std::memcpy(uv, vb.src + size_t(v) * vb.stride + e.offset, sizeof(uv));
-        bool unit = uv[0] >= 0 && uv[0] <= 1 && uv[1] >= 0 && uv[1] <= 1;
-        if (!unit) return false;
-    }
-    return true;
-}
-
-bool IsScopeMask(const State& s, const Assembled& a) {
-    if (!game::Wide() || !s.textures[0]) return false;
-    if (!a.vertices.empty() || a.vertex_count != kQuadCorners) return false;
-    bool mask_texcoords = (a.regs >> kMaskTexcoordReg & 1) && !(a.regs >> kIm2DTexcoordReg & 1);
-    if (!mask_texcoords || !UnitCoordinates(a, kMaskTexcoordReg)) return false;
-    const VertexElement& e = a.elements[kPositionReg];
-    const VertexBuffer& vb = a.buffers[e.buffer];
-    if (FloatCount(e.format) < 2 || !vb.src || !vb.stride) return false;
-    if (uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-    float lo[2] = {kScreenWidth, kScreenHeight};
-    float hi[2] = {0, 0};
-    for (uint32_t v = 0; v < a.vertex_count; v++) {
-        float p[2];
-        std::memcpy(p, vb.src + size_t(v) * vb.stride + e.offset, sizeof(p));
-        for (int i = 0; i < 2; i++) {
-            lo[i] = std::min(lo[i], p[i]);
-            hi[i] = std::max(hi[i], p[i]);
-        }
-    }
-    return lo[0] == 0 && lo[1] == 0 && hi[0] == kScreenWidth && hi[1] == kScreenHeight;
-}
-
-// A small draw whose every float2 input lies in 0..1: sprites, HUD pieces, text, full screen passes. The console's
-// pixel centres sample such a quad from its first texel to half a texel short of its far edge; upscaled, the far
-// edge's last half texel is drawn too, and wrapped it blends in the opposite edge (thin dark lines on HUD sprites).
-// Clamped, it takes the edge texel instead, which a wrapped texture used once over 0..1 has there anyway.
-bool UnitTexcoords(const Assembled& a) {
-    constexpr float kLo = -1e-4f;
-    constexpr float kHi = 1.0001f;
-    constexpr uint32_t kSmallDrawVertices = 4096;  // most vertices a small draw has
-    if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
-    bool any = false;
-    for (int r = 0; r < 16; r++) {
-        const VertexElement& e = a.elements[size_t(r)];
-        if (!(a.regs >> r & 1) || e.format != DXGI_FORMAT_R32G32_FLOAT) continue;
-        const VertexBuffer& vb = a.buffers[e.buffer];
-        if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-        for (uint32_t v = 0; v < a.vertex_count; v++) {
-            float uv[2];
-            std::memcpy(uv, vb.src + size_t(v) * vb.stride + e.offset, sizeof(uv));
-            if (!(uv[0] >= kLo && uv[0] <= kHi && uv[1] >= kLo && uv[1] <= kHi)) return false;
-        }
-        any = true;
-    }
-    return any;
-}
-
-// UnitTexcoords only changes stages that wrap
-bool AnyStageWraps(const State& s) {
-    for (const auto& t : s.tss) {
-        if (t[kTssAddressU] == kTaddressWrap || t[kTssAddressV] == kTaddressWrap) return true;
-    }
-    return false;
-}
-
-// The float2 input's bounds when a small direct draw has exactly one and stage 0 reads it as it is: the part of the
-// texture the draw shows, a sprite of a sheet for HUD and menu pieces
-bool TexcoordBounds(const State& s, const Assembled& a, float lo[2], float hi[2]) {
-    constexpr float kLo = -1e-4f;
-    constexpr float kHi = 1.0001f;
-    constexpr uint32_t kSmallDrawVertices = 4096;
-    const auto& stage = s.tss[0];
-    if (stage[kTssTexCoordIndex] || stage[kTssTextureTransformFlags]) return false;
-    if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
-    int found = -1;
-    for (int r = 0; r < 16; r++) {
-        if (!(a.regs >> r & 1) || a.elements[size_t(r)].format != DXGI_FORMAT_R32G32_FLOAT) continue;
-        if (found >= 0) return false;
-        found = r;
-    }
-    if (found < 0) return false;
-    const VertexElement& e = a.elements[size_t(found)];
-    const VertexBuffer& vb = a.buffers[e.buffer];
-    if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-    lo[0] = lo[1] = kHi;
-    hi[0] = hi[1] = kLo;
-    for (uint32_t v = 0; v < a.vertex_count; v++) {
-        float uv[2];
-        std::memcpy(uv, vb.src + size_t(v) * vb.stride + e.offset, sizeof(uv));
-        for (int i = 0; i < 2; i++) {
-            if (!(uv[i] >= kLo && uv[i] <= kHi)) return false;
-            lo[i] = std::min(lo[i], uv[i]);
-            hi[i] = std::max(hi[i], uv[i]);
-        }
-    }
-    return true;
-}
-
-// The console's pixel centres keep a sprite's samples about half a texel inside its part of the sheet. Upscaled,
-// edge pixels sample nearer the part's border and blend in the next sprite: thin lines along HUD and menu pieces.
-// Stage 0 is clamped half a texel inside the part instead.
-void D3D12Backend::ApplyAtlasClamp(const State& s, const Assembled& a, DrawTextures& stages) {
-    TexInfo& info = stages.info[0];
-    if (ext_ || info.kind != kTex2D || info.rect || info.shadow || (info.flags & kTexWide)) return;
-    TextureDesc d;
-    if (!s.textures[0] || !Describe(s.textures[0], d) || !d.width || !d.height) return;
-    float lo[2];
-    float hi[2];
-    if (!TexcoordBounds(s, a, lo, hi)) return;
-    float half[2] = {0.5f / float(d.width), 0.5f / float(d.height)};
-    for (int i = 0; i < 2; i++) {
-        stages.atlas[i] = lo[i] + half[i];
-        stages.atlas[2 + i] = std::max(hi[i] - half[i], stages.atlas[i]);
-    }
-    info.flags |= kTexAtlasClamp;
-}
-
-// u = 0.5 + (u - 0.5) / narrow on a copy of the vertices, the guest's own are left as they are
-void D3D12Backend::SpreadScopeMask(Assembled& a) {
-    const VertexElement& e = a.elements[kMaskTexcoordReg];
-    VertexBuffer& vb = a.buffers[e.buffer];
-    scope_vertices_.assign(vb.src, vb.src + vb.bytes);
-    float narrow = game::Narrow();
-    for (uint32_t v = 0; v < a.vertex_count; v++) {
-        uint8_t* at = scope_vertices_.data() + size_t(v) * vb.stride + e.offset;
-        float u;
-        std::memcpy(&u, at, sizeof(u));
-        u = 0.5f + (u - 0.5f) / narrow;
-        std::memcpy(at, &u, sizeof(u));
-    }
-    vb.src = scope_vertices_.data();
-}
-
-// u clamped half a texel inside the mask, v left free
-void D3D12Backend::ClampScopeMask(const State& s, DrawTextures& stages) {
-    constexpr float kFree = 1e9f;
-    TextureDesc d;
-    if (!Describe(s.textures[0], d) || !d.width) return;
-    float half = 0.5f / float(d.width);
-    stages.atlas[0] = half;
-    stages.atlas[1] = -kFree;
-    stages.atlas[2] = 1 - half;
-    stages.atlas[3] = kFree;
-    stages.info[0].flags |= kTexAtlasClamp;
 }
 
 // a stage without a texture gets a null view of its kind; the samplers read the views after
@@ -3530,14 +2054,6 @@ void D3D12Backend::SetBlendFactorStencilRef(const State& s, const PsoKey& k) {
     cl_->OMSetStencilRef(ref);
 }
 
-D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
-    if (a.topology == Topology::Points) return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
-    if (a.topology == Topology::Lines) {
-        return a.strip ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP : D3D_PRIMITIVE_TOPOLOGY_LINELIST;
-    }
-    return a.strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-}
-
 void D3D12Backend::UploadVertexBuffers(const Assembled& a) {
     D3D12_VERTEX_BUFFER_VIEW vbv[16];
     for (uint32_t i = 0; i < a.buffer_count; i++) {
@@ -3589,14 +2105,14 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (game::g_fast_forward) return;  // a skipped cutscene plays on unseen
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
-    if (cap_) CapStep(s.rt);
+    if (cap_.file) CapStep(s.rt);
     if (DepthCopy(s)) return;
     DrawEnd draw_end{ext_};
     if (ext_) ext_->BeginDraw(s);
     Assembled& a = asm_;
     if (!AssembleDraw(s, prim, start, count, indices, a)) return;
     bool scope_mask = IsScopeMask(s, a);
-    if (scope_mask) SpreadScopeMask(a);
+    if (scope_mask) SpreadScopeMask(a, scope_vertices_);
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return;
@@ -3611,7 +2127,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
-    ApplyAtlasClamp(s, a, stages);
+    if (!ext_) ApplyAtlasClamp(s, a, stages);
     if (scope_mask) ClampScopeMask(s, stages);
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
@@ -3635,10 +2151,11 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     DrawConstants c{};
     UploadConstants(s, sh, k, stages, size, c);
 
-    if (cap_) {
-        CaptureDraw(s, prim, count, k, c, stages);
-        EndDrawCapture(s, a, count, c);
-        CaptureShaders(s, a, sh, pk);
+    if (cap_.file) {
+        WriteDrawLine(cap_, s, {prim, count, bound_ds_ ? s.zs.data : 0}, k, c);
+        CaptureTextures(s, stages);
+        EndDrawLine(cap_, s, a, count, c);
+        CaptureShaders(cap_, s, a, sh, pk);
     }
 
     // texture views and samplers, viewport and scissor, blend factor and stencil reference
@@ -3648,13 +2165,6 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // geometry
     DrawGeometry(a);
-}
-
-// a guest rect scaled to the target and clamped to it
-D3D12_RECT ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {
-    float sc = float(t.w) / t.gw;
-    return {std::clamp<LONG>(LONG(x0 * sc), 0, t.w), std::clamp<LONG>(LONG(y0 * sc), 0, t.h),
-            std::clamp<LONG>(LONG(x1 * sc), 0, t.w), std::clamp<LONG>(LONG(y1 * sc), 0, t.h)};
 }
 
 // rs: the rects buffer, reused across targets
@@ -3700,9 +2210,8 @@ ID3D12PipelineState* D3D12Backend::EnsureClearPipeline(DXGI_FORMAT rtv, uint8_t 
     uint64_t key = Hash(kClearHlsl, std::strlen(kClearHlsl), seed);
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(kClearHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kClearHlsl, "psmain", "ps_5_0", h);
+    ID3DBlob* vs = shaders_.Compile(kClearHlsl, "vs", "vs_5_0");
+    ID3DBlob* ps = shaders_.Compile(kClearHlsl, "psmain", "ps_5_0");
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
     d.BlendState.RenderTarget[0].RenderTargetWriteMask = mask;
@@ -3738,9 +2247,9 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
     if (!EnsureOcclusionTargets(rt->w, rt->h)) return;
     ao_frame_ = presents_ + 1;
-    if (cap_) {
+    if (cap_.file) {
         CapStep(s.rt);
-        fprintf(cap_, "%04u occlusion rt %08X ds %08X\n", cap_i_++, s.rt.data, s.zs.data);
+        fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
     }
     uint32_t samples = Ms(*ds);
     LOG_FIRST(1, "d3d12: ambient occlusion %s %ux%u, %u samples, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
@@ -3809,9 +2318,8 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
     std::string text = std::string(a.ms_depth ? "#define MS 1\n" : "") + kAoHlsl;
-    uint64_t h;
-    ID3DBlob* vs = Compile(text, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(text, a.entry, "ps_5_0", h);
+    ID3DBlob* vs = shaders_.Compile(text, "vs", "vs_5_0");
+    ID3DBlob* ps = shaders_.Compile(text, a.entry, "ps_5_0");
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out);
     if (a.multiply) OcclusionBlend(d.BlendState.RenderTarget[0]);
@@ -3869,10 +2377,10 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         return;
     }
     PerfScope perf_clear{g_perf.clear};
-    if (cap_) {
+    if (cap_.file) {
         CapStep(s.rt);
-        fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_i_++, s.rt.data, s.zs.data, flags,
-                color, z);
+        fprintf(cap_.file, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_.i++, s.rt.data, s.zs.data,
+                flags, color, z);
     }
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -3885,80 +2393,6 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         if (t) ClearTarget(*t, s, c, rs);
     }
 }
-
-// CopyRects' guest lists: src_rects RECTs, dst_points POINTs, all int32
-constexpr uint32_t kGuestRectBytes = 16;
-constexpr uint32_t kRectLeft = 0;
-constexpr uint32_t kRectTop = 4;
-constexpr uint32_t kRectRight = 8;
-constexpr uint32_t kRectBottom = 12;
-constexpr uint32_t kGuestPointBytes = 8;
-constexpr uint32_t kPointX = 0;
-constexpr uint32_t kPointY = 4;
-
-struct GuestRect {
-    int32_t left;
-    int32_t top;
-    int32_t right;
-    int32_t bottom;
-};
-
-struct GuestPoint {
-    int32_t x;
-    int32_t y;
-};
-
-GuestRect ReadGuestRect(uint32_t rects, uint32_t i) {
-    uint32_t r = rects + i * kGuestRectBytes;
-    GuestRect g;
-    g.left = int32_t(kernel::R32(r + kRectLeft));
-    g.top = int32_t(kernel::R32(r + kRectTop));
-    g.right = int32_t(kernel::R32(r + kRectRight));
-    g.bottom = int32_t(kernel::R32(r + kRectBottom));
-    return g;
-}
-
-GuestPoint ReadGuestPoint(uint32_t points, uint32_t i) {
-    uint32_t p = points + i * kGuestPointBytes;
-    GuestPoint g;
-    g.x = int32_t(kernel::R32(p + kPointX));
-    g.y = int32_t(kernel::R32(p + kPointY));
-    return g;
-}
-
-// a drawn copy's rect in guest pixels: the source corners and where it lands
-struct DrawnRect {
-    float x0 = 0;
-    float y0 = 0;
-    float x1 = 0;
-    float y1 = 0;
-    float dx = 0;
-    float dy = 0;
-};
-
-// without dst_points the rect lands where it is
-DrawnRect ReadDrawnRect(uint32_t src_rects, uint32_t dst_points, uint32_t i) {
-    GuestRect g = ReadGuestRect(src_rects, i);
-    DrawnRect r;
-    r.x0 = float(g.left);
-    r.y0 = float(g.top);
-    r.x1 = float(g.right);
-    r.y1 = float(g.bottom);
-    r.dx = r.x0;
-    r.dy = r.y0;
-    if (dst_points) {
-        GuestPoint p = ReadGuestPoint(dst_points, i);
-        r.dx = float(p.x);
-        r.dy = float(p.y);
-    }
-    return r;
-}
-
-// a guest coordinate read as unsigned, times the host scale
-UINT ScaleUnsigned(int32_t v, float sc) { return UINT(uint32_t(v) * sc); }
-
-// a drawn copy's taps round down a ratio a hair over a whole number
-constexpr float kTapsSlack = 1e-3f;
 
 // one Blit per rect: for formats that differ or a multisampled target
 void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D12_RESOURCE_STATES& src_state,
@@ -4036,10 +2470,10 @@ void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
                         uint32_t dst_points, float, float) {
     PerfScope perf_copy{g_perf.copy};
     Target* src_t = FindTarget(src, false);
-    if (cap_) {
+    if (cap_.file) {
         const char* from = "memory";
         if (src_t) from = src_t->drawn ? "target" : "idle target";
-        fprintf(cap_, "%04u copy %08X %s to %08X\n", cap_i_++, src.data, from, dst.data);
+        fprintf(cap_.file, "%04u copy %08X %s to %08X\n", cap_.i++, src.data, from, dst.data);
     }
     // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there
     if (!src_t || !src_t->drawn) {
@@ -4063,9 +2497,9 @@ void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
         return;
     }
     CopyByRegion(*src_t, from, *st, *dst_t, l);
-    if (cap_) {
+    if (cap_.file) {
         char name[32];
-        snprintf(name, sizeof(name), "%04u_copy_%08X", cap_i_, dst_t->data);
+        snprintf(name, sizeof(name), "%04u_copy_%08X", cap_.i, dst_t->data);
         CapSave(*dst_t, name);
     }
 }
@@ -4129,44 +2563,10 @@ void D3D12Backend::FinishCapture(const Surface& front) {
         D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         CapSave({.res = t.res.Get(), .state = &st, .fmt = t.fmt, .w = t.w, .h = t.h}, name);
     }
-    fclose(cap_);
-    cap_ = nullptr;
+    fclose(cap_.file);
+    cap_.file = nullptr;
     cap_tex_.clear();
-    LOGI("d3d12: frame captured to %s", cap_dir_.string().c_str());
-}
-
-void D3D12Backend::StartCapture() {
-    SYSTEMTIME tm;
-    GetLocalTime(&tm);
-    char stamp[32];
-    snprintf(stamp, sizeof(stamp), "%02u%02u%02u", tm.wHour, tm.wMinute, tm.wSecond);
-    std::error_code ec;
-    cap_dir_ = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir() / stamp, ec);
-    std::filesystem::create_directories(cap_dir_, ec);
-    cap_ = _wfopen((cap_dir_ / "frame.txt").c_str(), L"w");
-    cap_i_ = cap_rt_ = 0;
-    cap_seen_.clear();
-    cap_sh_.clear();
-}
-
-// ramp_ holds the red, green and blue ramps, 256 entries each
-constexpr int kRampRed = 0;
-constexpr int kRampGreen = 256;
-constexpr int kRampBlue = 512;
-
-uint32_t PictureSetting() { return game::Opt().brightness << 8 | game::Opt().contrast; }
-
-// Brightness and contrast from 0 to 100, 50 each leaves the picture alone. Black and white stay put: contrast is an
-// S curve about mid grey (slope 0.5 to 2), brightness a gamma from 2 to 0.5
-void PictureCurve(uint32_t brightness, uint32_t contrast, uint8_t (&curve)[256]) {
-    float k = std::exp2((float(contrast) - 50.0f) / 50.0f);
-    float g = std::exp2((50.0f - float(brightness)) / 50.0f);
-    for (int i = 0; i < 256; i++) {
-        float x = float(i) / 255.0f;
-        float y = x < 0.5f ? 0.5f * std::pow(2.0f * x, k) : 1.0f - 0.5f * std::pow(2.0f - 2.0f * x, k);
-        float v = std::pow(y, g);
-        curve[i] = uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
-    }
+    LOGI("d3d12: frame captured to %s", cap_.dir.string().c_str());
 }
 
 // the game's ramp from its brightness screen, then the brightness and contrast settings over it
@@ -4174,54 +2574,16 @@ void D3D12Backend::UploadGammaRamp() {
     constexpr uint32_t kRampBytes = 256 * 4;  // one BGRA texel per ramp entry
     ramp_dirty_ = false;
     picture_set_ = PictureSetting();
-    uint8_t curve[256];
-    PictureCurve(game::Opt().brightness, game::Opt().contrast, curve);
-    auto shown = [&](int channel, int i) { return curve[game_ramp_ ? ramp_[channel + i] : i]; };
+    uint8_t bgra[kRampBytes];
+    gamma_ = FillGammaRamp(game_ramp_ ? ramp_ : nullptr, bgra);
     Alloc a = Upload(kRampBytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    bool identity = true;
-    for (int i = 0; i < 256; i++) {
-        uint8_t* p = a.cpu + i * 4;
-        p[0] = shown(kRampBlue, i);
-        p[1] = shown(kRampGreen, i);
-        p[2] = shown(kRampRed, i);
-        p[3] = 255;
-        identity &= p[0] == i && p[1] == i && p[2] == i;
-    }
-    gamma_ = !identity;
+    std::memcpy(a.cpu, bgra, kRampBytes);
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dl{lut_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     D3D12_TEXTURE_COPY_LOCATION sl{a.res, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
     sl.PlacedFootprint.Offset = a.off;
     sl.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, 256, 1, 1, kRampBytes};
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
-}
-
-// Colour blind modes: Machado 2009 simulation at full severity, then Fidaner's daltonize, which moves the difference
-// the eye loses into channels it still sees. Rows of protanopia, deuteranopia, tritanopia.
-constexpr float kColourBlindSimulate[3][9] = {
-    {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f, -0.003882f, -0.048116f, 1.051998f},
-    {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f, -0.011820f, 0.042940f, 0.968881f},
-    {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f, 0.004733f, 0.691367f, 0.303900f},
-};
-constexpr float kColourBlindShift[3][9] = {
-    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
-    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
-    {1, 0, 0.7f, 0, 1, 0.7f, 0, 0, 0},
-};
-
-// mode 1 to 3: identity + shift * (identity - simulate)
-std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
-    const float* sim = kColourBlindSimulate[mode - 1];
-    const float* shift = kColourBlindShift[mode - 1];
-    std::array<float, 9> m{};
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) {
-            float lost = 0;
-            for (int k = 0; k < 3; k++) lost += shift[r * 3 + k] * (float(k == c) - sim[k * 3 + c]);
-            m[r * 3 + c] = float(r == c) + lost;
-        }
-    }
-    return m;
 }
 
 void D3D12Backend::BlitFrame(Target& t, ID3D12Resource* r, DXGI_FORMAT rtv) {
@@ -4328,10 +2690,6 @@ bool D3D12Backend::CreateLookupTexture(ComPtr<ID3D12Resource>& r, const SmaaLook
     return true;
 }
 
-// SMAA's own targets: edges, then blend weights, then the blended frame in the frame's format
-constexpr DXGI_FORMAT kSmaaEdgeFormat = DXGI_FORMAT_R8G8_UNORM;
-constexpr DXGI_FORMAT kSmaaWeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-
 bool D3D12Backend::EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
     if (smaa_[2] && smaa_w_ == w && smaa_h_ == h && smaa_fmt_ == fmt) return true;
     smaa_w_ = smaa_h_ = 0;
@@ -4392,7 +2750,6 @@ bool D3D12Backend::DrawSmaaPasses(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t
     Transition(smaa_[2].Get(), smaa_state_[2], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     return true;
 }
-
 
 void D3D12Backend::DrawSdrFrame(Target* t, ID3D12Resource* r, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
     float black[4] = {0, 0, 0, 1};
@@ -4497,48 +2854,12 @@ void D3D12Backend::CountFps() {
     }
 }
 
-void LogPerf() {
-    static PerfClock::time_point perf_start = PerfClock::now();
-    static uint64_t perf_frames = 0;
-    perf_frames++;
-    double el = PerfMs(perf_start);
-    if (el >= 1000.0) {
-        Perf& p = g_perf;
-        double n = double(perf_frames);
-        double host = p.draw + p.clear + p.copy + p.present + p.sync;
-        LOGI("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
-             "compile %.2f; clear %.2f copy %.2f sync %.2f present %.2f [swap %.2f wait %.2f]) other %.2f",
-             n * 1000.0 / el, el / n, host / n, p.draw / n, p.assemble / n, p.bind / n, p.sig / n, p.texup / n,
-             p.compile / n, p.clear / n, p.copy / n, p.sync / n, p.present / n, p.swap / n, p.wait / n,
-             (el - host) / n);
-        LOGI("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
-             "resource %.2f fence %.2f flush %.2f copy %.2f, next frame %.2f) | read-backs waited for: %.1f lock, "
-             "%.1f NOOVERWRITE",
-             g_perf_capture_ns.exchange(0) / n / 1e6, g_perf_wait_ns.exchange(0) / n / 1e6,
-             g_perf_waits.exchange(0) / n, g_perf_wait_kind_ns[0].exchange(0) / n / 1e6,
-             g_perf_wait_kind_ns[1].exchange(0) / n / 1e6, g_perf_wait_kind_ns[2].exchange(0) / n / 1e6,
-             g_perf_wait_kind_ns[3].exchange(0) / n / 1e6, g_perf_wait_kind_ns[4].exchange(0) / n / 1e6,
-             g_perf_wait_kind_ns[5].exchange(0) / n / 1e6, g_perf_sync_block.exchange(0) / n,
-             g_perf_sync_late.exchange(0) / n);
-        LOGI("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
-             "hashed | %.1f tex uploads %.2f MB, %.1f new tex, %.1f new targets, %.1f target uploads, %.1f shrinks, "
-             "%.1f read-backs %.1f late | %llu shaders %llu psos this second",
-             p.draws / n, p.raw / n, p.verts / n / 1000.0, p.upload / n / 1048576.0, p.overflow / n, p.sigs / n,
-             p.sig_bytes / n / 1048576.0, p.texups / n, p.texup_bytes / n / 1048576.0, p.newtex / n,
-             p.targets / n, p.rtups / n, p.shrinks / n, p.syncs / n, p.lates / n,
-             (unsigned long long)p.shaders, (unsigned long long)p.psos);
-        g_perf = Perf{};
-        perf_start = PerfClock::now();
-        perf_frames = 0;
-    }
-}
-
 void D3D12Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
-    if (cap_) {
+    if (cap_.file) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
-        StartCapture();
+        StartCapture(cap_);
     }
     UpdateHdrDisplay();
     ResizeSwap();
@@ -4812,37 +3133,11 @@ bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::ve
     return true;
 }
 
-// BMP file and info header: byte offsets of the fields CapSave writes
-constexpr int kBmpHeaderBytes = 54;
-constexpr int kBmpFileSize = 2;
-constexpr int kBmpPixelOffset = 10;
-constexpr int kBmpInfoSize = 14;
-constexpr int kBmpWidth = 18;
-constexpr int kBmpHeight = 22;  // negative: rows top down
-constexpr int kBmpPlanes = 26;
-constexpr int kBmpBitCount = 28;
-constexpr int kBmpImageSize = 34;
-constexpr uint32_t kBmpInfoBytes = 40;
-
 void D3D12Backend::CapSave(const CapImage& img, const char* name) {
     ComPtr<ID3D12Resource> down = Shrink(img.res, *img.state, img.fmt, img.w, img.h, {.mul = img.mul});
     std::vector<uint8_t> px;
     if (!down || !ReadBack(down.Get(), img.w, img.h, px)) return;
-    FILE* f = _wfopen((cap_dir_ / (std::string(name) + ".bmp")).c_str(), L"wb");
-    if (!f) return;
-    uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
-    auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
-    put(kBmpFileSize, kBmpHeaderBytes + uint32_t(px.size()));
-    put(kBmpPixelOffset, kBmpHeaderBytes);
-    put(kBmpInfoSize, kBmpInfoBytes);
-    put(kBmpWidth, img.w);
-    put(kBmpHeight, uint32_t(-int32_t(img.h)));
-    hd[kBmpPlanes] = 1;
-    hd[kBmpBitCount] = 32;
-    put(kBmpImageSize, uint32_t(px.size()));
-    fwrite(hd, 1, kBmpHeaderBytes, f);
-    fwrite(px.data(), 1, px.size(), f);
-    fclose(f);
+    WriteBmp(cap_, name, px, img.w, img.h);
 }
 
 void D3D12Backend::CapSave(Target& t, const char* name) {
@@ -4857,26 +3152,26 @@ void D3D12Backend::CapSave(Target& t, const char* name) {
 // the frame moves to another target: save the one it leaves
 void D3D12Backend::CapStep(const Surface& rt) {
     uint32_t d = rt.header ? mem::VirtualFromPhysical(rt.data) : 0;
-    if (d == cap_rt_) return;
-    auto it = TargetAt(cap_rt_, false);
-    if (cap_rt_ && it != targets_.end()) {
+    if (d == cap_.rt) return;
+    auto it = TargetAt(cap_.rt, false);
+    if (cap_.rt && it != targets_.end()) {
         char name[32];
-        snprintf(name, sizeof(name), "%04u_%08X", cap_i_, cap_rt_);
+        snprintf(name, sizeof(name), "%04u_%08X", cap_.i, cap_.rt);
         CapSave(it->second, name);
     }
-    auto z = TargetAt(cap_rt_, true);
-    if (cap_rt_ && z != targets_.end()) {
+    auto z = TargetAt(cap_.rt, true);
+    if (cap_.rt && z != targets_.end()) {
         char name[32];
-        snprintf(name, sizeof(name), "%04u_%08X_z", cap_i_, cap_rt_);
+        snprintf(name, sizeof(name), "%04u_%08X_z", cap_.i, cap_.rt);
         CapSave(z->second, name);
     }
-    cap_rt_ = d;
+    cap_.rt = d;
 }
 
 void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
-    if (!cap_) return;
+    if (!cap_.file) return;
     char name[32];
-    snprintf(name, sizeof(name), "%04u_%s_%08X", cap_i_, tag, t.data);
+    snprintf(name, sizeof(name), "%04u_%s_%08X", cap_.i, tag, t.data);
     D3D12_RESOURCE_STATES* st;
     ID3D12Resource* r = Flat(t, st);
     if (!r) return;
