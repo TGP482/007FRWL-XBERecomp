@@ -249,6 +249,7 @@ struct Samplers {
 
 class D3D11Backend final : public Backend {
 public:
+    ~D3D11Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
@@ -262,6 +263,7 @@ public:
     void RecordLate(uint32_t data) override;
     void Flush() override { ctx_->Flush(); }
     void SetGamma(const uint8_t* ramp) override;
+    bool Lost() override { return dev_ && FAILED(dev_->GetDeviceRemovedReason()); }
 
 private:
     // Init, in order, each callee right after its caller
@@ -418,6 +420,7 @@ private:
     ComPtr<IDXGISwapChain3> swap_;
     ComPtr<ID3D11RenderTargetView> bb_rtv_;
     bool tearing_ = false;
+    bool ready_ = false;  // Init got as far as ImGui's renderer
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
 
@@ -544,10 +547,29 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     CreateBuffers();
     CreatePassStates();
     cache::OpenShaderFiles();
-    ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    {
+        // a renderer swapped in starts while the window thread runs ImGui
+        std::lock_guard lock(app::UiLock());
+        ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    }
     LoadSettings();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
+}
+
+// a renderer swap: the build threads let go of this one; the swap chain goes, then the context lets go of it and
+// flushes, before the next renderer makes its own for the window
+D3D11Backend::~D3D11Backend() {
+    cache::DropJobs();
+    if (ready_) {
+        std::lock_guard lock(app::UiLock());
+        ImGui_ImplDX11_Shutdown();
+    }
+    bb_rtv_.Reset();
+    swap_.Reset();
+    if (!ctx_) return;
+    ctx_->ClearState();
+    ctx_->Flush();
 }
 
 bool D3D11Backend::CreateDevice() {

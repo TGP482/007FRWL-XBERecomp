@@ -356,9 +356,21 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
         g_depth = NewSurface(w, h, zf, zf == 0x30 || zf == 0x31 ? 2 : 4);  // 0x30 LIN_D16, 0x31 LIN_F16
     }
     if (!g_backend) {
-        g_backend = gpu::CreateRenderer(app::Get().renderer);
-        if (!g_backend->Init(w, h)) LOGE("d3d: renderer init failed");
-        if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
+        app::Renderer renderer = gpu::Renderer(app::Get().renderer);
+        g_backend = gpu::CreateRenderer(renderer);
+        // the threaded backend keeps the size for a renderer swapped in later
+        if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend), renderer);
+        if (!g_backend->Init(w, h)) {
+            LOGE("d3d: renderer init failed");
+            wchar_t text[160];
+            swprintf(text, std::size(text),
+                     L"%hs could not be started. Make sure your graphics card supports it and its driver is up to "
+                     L"date.",
+                     app::RendererName(renderer));
+            // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
+            MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+            kernel::Shutdown(1);
+        }
     }
     g_state = gpu::State{};
     g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
