@@ -35,6 +35,8 @@
 #include "d3d/backend_common.h"
 #include "d3d/occlusion.h"
 #include "d3d/pipeline_cache.h"
+#include "d3d/smaa_shader.h"
+#include "d3d/smaa_textures.h"
 #include "d3d/viewport_constants.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -56,6 +58,11 @@ constexpr float kLodBiasMax = 15.99f;
 constexpr DXGI_FORMAT kDepthTypeless = DXGI_FORMAT_R24G8_TYPELESS;
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 constexpr DXGI_FORMAT kDepthRead = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+// HDR10 output's targets: the frame, then the panel over it
+constexpr int kOutFrame = 0;
+constexpr int kOutPanel = 1;
+constexpr int kOutTargets = 2;
+constexpr int kSmaaTargets = 3;
 
 // colour, depth and stencil over part of a target, where Direct3D 11 clears whole views only
 const char* kRectClearHlsl = R"(
@@ -191,6 +198,13 @@ struct ShrinkOptions {
     float mul = 1;
 };
 
+// a texture full screen passes draw and later ones read
+struct PassTarget {
+    ComPtr<ID3D11Texture2D> res;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+};
+
 // a full screen pass's shaders
 struct PassShaders {
     ComPtr<ID3D11VertexShader> vs;
@@ -263,6 +277,10 @@ private:
     const PassShaders* EnsurePass(uint64_t key, const char* hlsl, const char* vs_entry, const char* ps_entry,
                                   const char* defines = "");
     void BindPass(const PassShaders& pass, const void* constants, size_t bytes);
+    // hlsl's vs_entry and entry over rtv, reading src at t0 to t2 and p at b1
+    bool DrawPass(const char* hlsl, const char* vs_entry, const char* entry, ID3D11RenderTargetView* rtv, uint32_t w,
+                  uint32_t h, ID3D11ShaderResourceView* const src[3], const float p[8]);
+    bool CreatePassTarget(PassTarget& p, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     void Blit(ID3D11ShaderResourceView* src, const float uvrect[4], const BlitOptions& o = {});
 
     // targets
@@ -337,10 +355,20 @@ private:
 
     // Present, in call order, each callee right after its caller; DrawFrame runs those down to RenderUi
     void FinishCapture(const Surface& front);
+    void UpdateHdrDisplay();
     void ResizeSwap();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     void UploadGammaRamp();
     void DrawFrame(Target* t);
     ID3D11ShaderResourceView* PrepareShownFrame(Target* t);
+    ID3D11ShaderResourceView* Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureSmaaLookups();
+    bool CreateLookupTexture(ComPtr<ID3D11ShaderResourceView>& srv, const SmaaLookup& l);
+    bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, const char* hlsl);
+    void DrawSdrFrame(Target* t, ID3D11ShaderResourceView* r);
+    bool EnsureOutTargets();
+    void DrawHdrFrame(Target* t, ID3D11ShaderResourceView* r);
     void BlitFrame(ID3D11ShaderResourceView* r);
     void RenderUi();
     void PollLate();
@@ -429,6 +457,22 @@ private:
     bool ramp_dirty_ = false;
     uint32_t picture_set_ = ~0u;  // brightness << 8 | contrast the lookup holds
     bool gamma_ = false;
+
+    HMONITOR hdr_mon_ = nullptr;
+    bool hdr_display_ = false;
+    bool hdr_want_ = false;  // the setting the back buffers were made for
+    bool hdr_out_ = false;   // they are HDR10
+    float paper_nits_ = kDefaultPaperNits;
+    float peak_nits_ = kDefaultPeakNits;
+    PassTarget out_[kOutTargets];
+    uint32_t out_w_ = 0;
+    uint32_t out_h_ = 0;
+
+    PassTarget smaa_[kSmaaTargets];
+    ComPtr<ID3D11ShaderResourceView> smaa_lut_[2];
+    uint32_t smaa_w_ = 0;
+    uint32_t smaa_h_ = 0;
+    DXGI_FORMAT smaa_fmt_ = DXGI_FORMAT_UNKNOWN;
 
     // surfaces locked without a wait: copies in flight, polled at present; the newest finished one waits in px for
     // the title's thread to take
@@ -710,6 +754,33 @@ void D3D11Backend::Blit(ID3D11ShaderResourceView* src, const float uvrect[4], co
     BindPass(*pass, c, sizeof(c));
     if (o.over) ctx_->OMSetBlendState(over_blend_.Get(), nullptr, 0xFFFFFFFF);
     ctx_->Draw(3, 0);
+}
+
+bool D3D11Backend::DrawPass(const char* hlsl, const char* vs_entry, const char* entry, ID3D11RenderTargetView* rtv,
+                            uint32_t w, uint32_t h, ID3D11ShaderResourceView* const src[3], const float p[8]) {
+    uint64_t source_seed = Hash(hlsl, std::strlen(hlsl));
+    uint64_t key = Hash(vs_entry, std::strlen(vs_entry), Hash(entry, std::strlen(entry), source_seed));
+    const PassShaders* pass = EnsurePass(key, hlsl, vs_entry, entry);
+    if (!pass) return false;
+    SetBlitTarget(rtv, w, h);
+    ctx_->PSSetShaderResources(0, 3, src);
+    BindPass(*pass, p, 8 * sizeof(float));
+    ctx_->Draw(3, 0);
+    // a source may be drawn to next
+    ID3D11ShaderResourceView* none[3] = {};
+    ctx_->PSSetShaderResources(0, 3, none);
+    return true;
+}
+
+bool D3D11Backend::CreatePassTarget(PassTarget& p, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    p = {};
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(fmt, w, h);
+    td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    bool made = SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &p.res)) &&
+                SUCCEEDED(dev_->CreateRenderTargetView(p.res.Get(), nullptr, &p.rtv)) &&
+                SUCCEEDED(dev_->CreateShaderResourceView(p.res.Get(), nullptr, &p.srv));
+    if (!made) p = {};
+    return made;
 }
 
 // a surface not the main buffer's size keeps a target apart from that size's at the same address
@@ -1846,23 +1917,54 @@ void D3D11Backend::FinishCapture(const Surface& front) {
     LOGI("d3d11: frame captured to %s", cap_.dir.string().c_str());
 }
 
+// the output the window's display has: a factory made before Windows HDR was switched no longer tells
+void D3D11Backend::UpdateHdrDisplay() {
+    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
+    if (mon == hdr_mon_ && factory_->IsCurrent()) return;
+    hdr_mon_ = mon;
+    ComPtr<IDXGIFactory4> fresh;
+    if (!factory_->IsCurrent() && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh)))) factory_ = fresh;
+    DXGI_OUTPUT_DESC1 desc{};
+    bool found = FindOutput(factory_.Get(), mon, desc);
+    hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    bool known_peak = found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxPeakNits;
+    peak_nits_ = known_peak ? desc.MaxLuminance : kDefaultPeakNits;
+    paper_nits_ = SdrWhiteNits(mon);
+    game::g_hdr_display = hdr_display_;
+    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", hdr_display_ ? "on" : "off", peak_nits_,
+         paper_nits_);
+}
+
 void D3D11Backend::ResizeSwap() {
     HWND hwnd = static_cast<HWND>(app::Window());
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == bb_w_ && h == bb_h_) return;
+    bool hdr = hdr_display_ && game::Opt().hdr_output;
+    if (w == bb_w_ && h == bb_h_ && hdr == hdr_want_) return;
     // the context lets go of the back buffer first
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     bb_rtv_.Reset();
     ctx_->Flush();
-    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, kBgra, flags))) LOGE("d3d11: back buffers not resized");
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_) ResizeBackBuffers(w, h, kBgra, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (hdr && !hdr_out_) LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
     CreateBackBufferView();
     bb_w_ = w;
     bb_h_ = h;
+}
+
+// false when the swap chain can't present in that colour space
+bool D3D11Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, fmt, flags))) return false;
+    UINT support = 0;
+    swap_->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap_->SetColorSpace1(space));
 }
 
 // the game's ramp from its brightness screen, then the brightness and contrast settings over it
@@ -1902,11 +2004,97 @@ void D3D11Backend::RenderUi() {
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }
 
-// what the frame shows: the target made readable
-ID3D11ShaderResourceView* D3D11Backend::PrepareShownFrame(Target* t) { return t ? Flat(*t) : nullptr; }
-
 void D3D11Backend::DrawFrame(Target* t) {
     ID3D11ShaderResourceView* r = PrepareShownFrame(t);
+    // without its targets an HDR10 back buffer stays black: an SDR frame would show in the wrong colours
+    if (!hdr_out_) {
+        DrawSdrFrame(t, r);
+    } else if (EnsureOutTargets()) {
+        DrawHdrFrame(t, r);
+    } else {
+        float black[4] = {0, 0, 0, 1};
+        ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
+    }
+}
+
+// what the frame shows: the target made readable, SMAA's blend of it when that is on
+ID3D11ShaderResourceView* D3D11Backend::PrepareShownFrame(Target* t) {
+    if (!t) return nullptr;
+    ID3D11ShaderResourceView* r = Flat(*t);
+    if (!r) return nullptr;
+    if (game::Opt().smaa) {
+        if (ID3D11ShaderResourceView* aa = Smaa(r, t->fmt, t->w, t->h)) r = aa;
+    }
+    return r;
+}
+
+// SMAA's blend of src, null when it can't run
+ID3D11ShaderResourceView* D3D11Backend::Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w,
+                                             uint32_t h) {
+    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    if (!EnsureSmaaLookups()) return nullptr;
+    if (!EnsureSmaaTargets(fmt, w, h)) return nullptr;
+    if (!DrawSmaaPasses(src, w, h, hlsl.c_str())) return nullptr;
+    return smaa_[2].srv.Get();
+}
+
+bool D3D11Backend::EnsureSmaaLookups() {
+    // smaa_textures.h: area 160 x 560 in two channels, search 64 x 16 in one
+    constexpr SmaaLookup area{DXGI_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea};
+    constexpr SmaaLookup search{DXGI_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch};
+    static_assert(sizeof(kSmaaArea) == area.w * area.h * area.bpp);
+    static_assert(sizeof(kSmaaSearch) == search.w * search.h * search.bpp);
+    if (smaa_lut_[1]) return true;
+    if (!CreateLookupTexture(smaa_lut_[0], area) || !CreateLookupTexture(smaa_lut_[1], search)) {
+        smaa_lut_[0].Reset();
+        smaa_lut_[1].Reset();
+        return false;
+    }
+    return true;
+}
+
+bool D3D11Backend::CreateLookupTexture(ComPtr<ID3D11ShaderResourceView>& srv, const SmaaLookup& l) {
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(l.fmt, l.w, l.h);
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    D3D11_SUBRESOURCE_DATA init{l.data, l.w * l.bpp, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(dev_->CreateTexture2D(&td, &init, &tex))) return false;
+    return SUCCEEDED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &srv));
+}
+
+bool D3D11Backend::EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (smaa_[2].srv && smaa_w_ == w && smaa_h_ == h && smaa_fmt_ == fmt) return true;
+    smaa_w_ = smaa_h_ = 0;
+    const DXGI_FORMAT f[kSmaaTargets] = {kSmaaEdgeFormat, kSmaaWeightFormat, fmt};
+    for (int i = 0; i < kSmaaTargets; i++) {
+        if (!CreatePassTarget(smaa_[i], f[i], w, h)) {
+            for (auto& p : smaa_) p = {};
+            return false;
+        }
+    }
+    smaa_w_ = w;
+    smaa_h_ = h;
+    smaa_fmt_ = fmt;
+    LOGI("d3d11: SMAA %ux%u", w, h);
+    return true;
+}
+
+// edges, blend weights, then the blend of src into smaa_[2]
+bool D3D11Backend::DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, const char* hlsl) {
+    // edge detection discards where there is no edge, so the edges start clear each frame
+    const float clear[4] = {};
+    float p[8] = {1.0f / w, 1.0f / h, float(w), float(h)};
+    ctx_->ClearRenderTargetView(smaa_[0].rtv.Get(), clear);
+    ID3D11ShaderResourceView* const edges[3] = {src, nullptr, nullptr};
+    if (!DrawPass(hlsl, "vs_edges", "smaa_edges", smaa_[0].rtv.Get(), w, h, edges, p)) return false;
+    ctx_->ClearRenderTargetView(smaa_[1].rtv.Get(), clear);
+    ID3D11ShaderResourceView* const weights[3] = {smaa_[0].srv.Get(), smaa_lut_[0].Get(), smaa_lut_[1].Get()};
+    if (!DrawPass(hlsl, "vs_weights", "smaa_weights", smaa_[1].rtv.Get(), w, h, weights, p)) return false;
+    ID3D11ShaderResourceView* const blend[3] = {src, smaa_[1].srv.Get(), nullptr};
+    return DrawPass(hlsl, "vs_blend", "smaa_blend", smaa_[2].rtv.Get(), w, h, blend, p);
+}
+
+void D3D11Backend::DrawSdrFrame(Target* t, ID3D11ShaderResourceView* r) {
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
     ID3D11RenderTargetView* bb = bb_rtv_.Get();
@@ -1914,6 +2102,33 @@ void D3D11Backend::DrawFrame(Target* t) {
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(r);
     RenderUi();
+}
+
+bool D3D11Backend::EnsureOutTargets() {
+    if (out_[kOutPanel].rtv && out_w_ == bb_w_ && out_h_ == bb_h_) return true;
+    out_w_ = bb_w_;
+    out_h_ = bb_h_;
+    bool made = CreatePassTarget(out_[kOutFrame], kOutFrameFormat, bb_w_, bb_h_) &&
+                CreatePassTarget(out_[kOutPanel], kBgra, bb_w_, bb_h_);
+    if (!made) LOG_FIRST(4, "d3d11: no %ux%u HDR10 output targets", bb_w_, bb_h_);
+    return made;
+}
+
+// frame and panel into their own targets, then both into the back buffer as HDR10, panel at SDR white
+void D3D11Backend::DrawHdrFrame(Target* t, ID3D11ShaderResourceView* r) {
+    ID3D11RenderTargetView* frame = out_[kOutFrame].rtv.Get();
+    ID3D11RenderTargetView* panel = out_[kOutPanel].rtv.Get();
+    float clear[4] = {0, 0, 0, 0};
+    ctx_->ClearRenderTargetView(frame, clear);
+    ctx_->ClearRenderTargetView(panel, clear);
+    ctx_->OMSetRenderTargets(1, &frame, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    if (t) BlitFrame(r);
+    ctx_->OMSetRenderTargets(1, &panel, nullptr);
+    RenderUi();
+    ID3D11ShaderResourceView* const src[3] = {out_[kOutFrame].srv.Get(), out_[kOutPanel].srv.Get(), nullptr};
+    float p[8] = {paper_nits_, peak_nits_, 0, 0};
+    DrawPass(kHdrHlsl, "vs", "hdr10", bb_rtv_.Get(), bb_w_, bb_h_, src, p);
 }
 
 void D3D11Backend::ReleaseOldTextures() {
@@ -1949,6 +2164,7 @@ void D3D11Backend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
+    UpdateHdrDisplay();
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
