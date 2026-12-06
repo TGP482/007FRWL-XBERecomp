@@ -27,8 +27,8 @@ list(FILTER XBE_HOST_SOURCES EXCLUDE REGEX "/src/game/")
 set_source_files_properties(src/common/gyro.cpp src/app/game_code.cpp
                             PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 # src/d3d, src/dsound, src/audio, src/app/game_code.cpp and src/common/game_files.cpp replace the SDK's Direct3D,
-# Direct3D 12 renderer and the helpers its renderers share, DirectSound, audio output, game code window and game
-# finder; the SDK's Direct3D 11 and Vulkan renderers are left out
+# Direct3D 11 and 12 renderers and the helpers they share, DirectSound, audio output, game code window and game
+# finder; the SDK's Vulkan renderer is left out
 list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX
      "/(xdk/dsound|xdk/d3d8|gpu/d3d11|gpu/d3d12|gpu/vulkan|gpu/backend_common|audio/xaudio2|app/game_code|app/game_files)\\.cpp$")
 

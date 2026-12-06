@@ -285,16 +285,25 @@ void Run() {
     }
 }
 
+std::filesystem::path CacheDir() {
+    auto dir = app::ExeDir() / "shadercache";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
 }  // namespace
+
+void OpenShaderFiles() {
+    if (S().file == INVALID_HANDLE_VALUE) OpenShaders(CacheDir() / "shaders.bin");
+}
 
 void Open(ID3D12Device* dev, uint64_t root) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    auto dir = app::ExeDir() / "shadercache";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    auto dir = CacheDir();
     L().root = root;
-    OpenShaders(dir / "shaders.bin");
+    OpenShaderFiles();
     // per executable: offline and versus write theirs whole
     std::wstring stem = std::filesystem::path(exe).stem().wstring();
     OpenLibrary(dev, dir / (stem + L"_pipelines.bin"));

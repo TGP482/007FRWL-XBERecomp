@@ -50,7 +50,7 @@ ComPtr<ID3DBlob> CompileHlsl(const std::string& src, const std::string& entry, c
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry.c_str(), profile.c_str(),
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
     if (FAILED(hr)) {
-        LOGE("d3d12: %s compile failed: %s", profile.c_str(),
+        LOGE("shaders: %s compile failed: %s", profile.c_str(),
              err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
         return nullptr;
@@ -146,7 +146,7 @@ std::string ProgramPositionHlsl(std::string s) {
     static bool reported = false;
     if (!applied && !reported) {
         reported = true;
-        LOGE("d3d12: the fixed function position no longer matches ProgramPositionHlsl");
+        LOGE("shaders: the fixed function position no longer matches ProgramPositionHlsl");
     }
     return s;
 }
@@ -1185,9 +1185,17 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
-app::Renderer Renderer(app::Renderer) { return app::Renderer::D3D12; }
+// Vulkan, the setting on Wine, is not made for this title: the best Direct3D renderer the PC has instead
+app::Renderer Renderer(app::Renderer setting) {
+    if (setting != app::Renderer::Vulkan) return setting;
+    static const bool d3d12 = D3D12Supported();
+    return d3d12 ? app::Renderer::D3D12 : app::Renderer::D3D11;
+}
 
-std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
+    if (Renderer(setting) == app::Renderer::D3D11) return CreateD3D11Backend();
+    return CreateBackend();
+}
 
 bool D3D12Supported() {
     Microsoft::WRL::ComPtr<IDXGIFactory6> f6;

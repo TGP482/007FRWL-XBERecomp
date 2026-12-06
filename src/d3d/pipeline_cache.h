@@ -19,6 +19,8 @@ namespace gpu::cache {
 
 // shadercache\ beside the exe; root: a hash of the root signature every pipeline is made with
 void Open(ID3D12Device* dev, uint64_t root);
+// shaders.bin alone, for the Direct3D 11 renderer; Open does it too
+void OpenShaderFiles();
 
 // compiled bytecode by source hash; check, a second hash of the source, turns a key collision into a miss
 Microsoft::WRL::ComPtr<ID3DBlob> FindShader(uint64_t key, uint64_t check);

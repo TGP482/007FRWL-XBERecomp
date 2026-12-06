@@ -3190,18 +3190,8 @@ void D3D12Backend::WaitGpuFrame(uint64_t n) {
     if (fence > fence_->GetCompletedValue()) fence_->SetEventOnCompletion(fence, nullptr);
 }
 
-D3D12Backend* g_d3d12 = nullptr;
-
 }  // namespace
 
-std::unique_ptr<Backend> CreateBackend() {
-    auto backend = std::make_unique<D3D12Backend>();
-    g_d3d12 = backend.get();
-    return backend;
-}
-
-void WaitGpuFrame(uint64_t n) {
-    if (g_d3d12) g_d3d12->WaitGpuFrame(n);
-}
+std::unique_ptr<Backend> CreateBackend() { return std::make_unique<D3D12Backend>(); }
 
 }  // namespace gpu

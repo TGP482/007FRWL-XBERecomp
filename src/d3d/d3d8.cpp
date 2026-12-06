@@ -12,7 +12,6 @@
 #include "common/menu.h"
 #include "common/options.h"
 #include "core/diag.h"
-#include "d3d/gpu_frame.h"
 #include "d3d/occlusion.h"
 #include "d3d/pipeline_cache.h"
 #include "d3d/viewport_constants.h"
@@ -357,7 +356,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
         g_depth = NewSurface(w, h, zf, zf == 0x30 || zf == 0x31 ? 2 : 4);  // 0x30 LIN_D16, 0x31 LIN_F16
     }
     if (!g_backend) {
-        g_backend = gpu::CreateBackend();
+        g_backend = gpu::CreateRenderer(app::Get().renderer);
         if (!g_backend->Init(w, h)) LOGE("d3d: renderer init failed");
         if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
     }
@@ -606,7 +605,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     if (g_backend) {
         g_backend->Present(SurfaceOf(g_buffers[1]));
         // wait for the frame before: GPU bound frames pace like a frame cap
-        if (g_backend_presents) gpu::WaitGpuFrame(g_backend_presents - 1);
+        if (g_backend_presents) g_backend->WaitGpuFrame(g_backend_presents - 1);
         g_backend_presents++;
     }
     g_fog = {};
