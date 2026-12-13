@@ -13,6 +13,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/pipeline_cache.h"
+#include "gpu/spirv.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -46,12 +47,20 @@ constexpr uint64_t kSourceCheck = 0x007F0002C0FFEE11ull;  // seed of the second 
 ComPtr<ID3DBlob> CompileHlsl(const std::string& src, const std::string& entry, const std::string& profile,
                              uint64_t hash, uint64_t check) {
     ComPtr<ID3DBlob> code;
-    ComPtr<ID3DBlob> err;
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry.c_str(), profile.c_str(),
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
-    if (FAILED(hr)) {
-        LOGE("shaders: %s compile failed: %s", profile.c_str(),
-             err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+    std::string errors;
+    if (profile.starts_with(kSpirvPrefix)) {
+        code = CompileSpirv(src, entry, profile.substr(std::strlen(kSpirvPrefix)), errors);
+    } else {
+        ComPtr<ID3DBlob> err;
+        HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry.c_str(), profile.c_str(),
+                                D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+        if (FAILED(hr)) {
+            code = nullptr;
+            errors = err ? static_cast<const char*>(err->GetBufferPointer()) : "?";
+        }
+    }
+    if (!code) {
+        LOGE("shaders: %s compile failed: %s", profile.c_str(), errors.c_str());
         LOGE("%s", src.c_str());
         return nullptr;
     }
@@ -1185,15 +1194,11 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
-// Vulkan, the setting on Wine, is not made for this title: the best Direct3D renderer the PC has instead
-app::Renderer Renderer(app::Renderer setting) {
-    if (setting != app::Renderer::Vulkan) return setting;
-    static const bool d3d12 = D3D12Supported();
-    return d3d12 ? app::Renderer::D3D12 : app::Renderer::D3D11;
-}
+app::Renderer Renderer(app::Renderer setting) { return setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
-    if (Renderer(setting) == app::Renderer::D3D11) return CreateD3D11Backend();
+    if (setting == app::Renderer::Vulkan) return CreateVulkanBackend();
+    if (setting == app::Renderer::D3D11) return CreateD3D11Backend();
     return CreateBackend();
 }
 

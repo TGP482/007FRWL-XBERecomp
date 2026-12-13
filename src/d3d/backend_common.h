@@ -263,6 +263,12 @@ struct SmaaLookup {
     const uint8_t* data;
 };
 
+// a ShaderStore profile with this in front compiles to SPIR-V for the Vulkan renderer
+inline constexpr const char* kSpirvPrefix = "spirv:";
+inline constexpr const char* kSpirvVs = "spirv:vs_6_0";
+inline constexpr const char* kSpirvGs = "spirv:gs_6_0";
+inline constexpr const char* kSpirvPs = "spirv:ps_6_0";
+
 // shaders by source hash: Register keeps the source, EnsureCode finds the bytecode on disk or compiles it; with
 // compile false it only looks, and sets pending where the compiler is needed. Compile does both
 class ShaderStore {

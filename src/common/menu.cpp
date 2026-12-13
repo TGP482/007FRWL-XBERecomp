@@ -33,7 +33,6 @@
 #include "common/options.h"
 #include "common/pad_binds.h"
 #include "common/translations.h"
-#include "gpu/backend.h"
 
 namespace app {
 
@@ -99,8 +98,8 @@ constexpr std::pair<ImGuiCol, ImVec4> kPanelColors[] = {
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"GAME DEFAULT", "2x", "4x", "8x", "16x"};
-constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11};
-const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11"};
+constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
+const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 constexpr uint32_t kDrawDistances[] = {1, 2, 4, 8};
@@ -371,9 +370,9 @@ std::string StepColourBlind(Settings&, int step) {
     return kColourBlindNames[StepTable(kColourBlindModes, game::Opt().colour_blind, step)];
 }
 
-// the renderer the setting gets: Vulkan, Wine's default, is not offered
 std::string StepRenderer(Settings& s, int step) {
-    int i = gpu::Renderer(s.renderer) == Renderer::D3D11 ? 1 : 0;
+    int i = int(std::find(std::begin(kRenderers), std::end(kRenderers), s.renderer) - std::begin(kRenderers));
+    if (i == int(std::size(kRenderers))) i = 0;
     if (step) {
         i = StepIndex(i, step, int(std::size(kRenderers)));
         s.renderer = kRenderers[i];
