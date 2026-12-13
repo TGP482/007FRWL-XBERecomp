@@ -59,6 +59,7 @@ constexpr int kOutFrame = 0;
 constexpr int kOutPanel = 1;
 constexpr int kOutTargets = 2;
 constexpr int kSmaaTargets = 3;
+constexpr int kAoTargets = 2;
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
 constexpr VkImageLayout kCopySource = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -350,8 +351,9 @@ struct Buffer {
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;    // what shaders read: the colour, or a depth image's depth
-    VkImageView attach = VK_NULL_HANDLE;  // a depth image's depth and stencil as an attachment
+    VkImageView view = VK_NULL_HANDLE;     // what shaders read: the colour, or a depth image's depth
+    VkImageView attach = VK_NULL_HANDLE;   // a depth image's depth and stencil as an attachment
+    VkImageView stencil = VK_NULL_HANDLE;  // a depth image's stencil in green, made when a pass reads it
     Allocation mem;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -577,6 +579,7 @@ private:
     // resources
     bool CreateImage(const ImageDesc& d, Image& out);
     void DestroyImage(Image& i);
+    VkImageView EnsureStencilView(Image& img);
     bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Buffer& out);
     void DestroyBuffer(Buffer& b);
     void Retire(Image& i);
@@ -675,6 +678,21 @@ private:
     };
     void ClearTarget(Target& t, const State& s, const ClearArgs& c, std::vector<RECT>& rs);
     void ClearChannels(Target& t, const float col[4], uint8_t mask, const std::vector<VkClearRect>& cr);
+    // one full screen pass of kAoHlsl, its reads made readable first
+    struct AoPass {
+        const char* entry;
+        bool multiply = false;  // onto the target
+        Image* out;
+        Image* depth = nullptr;  // the scene's, with its stencil, read by the first pass
+        bool ms_depth = false;
+        Image* src = nullptr;  // the pass before
+        float step_x = 0;
+        float step_y = 0;
+    };
+    void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    bool OcclusionFits(const Target* rt, const Target* ds) const;
+    bool EnsureOcclusionTargets(uint32_t w, uint32_t h);
+    bool DrawOcclusionPass(const AoPass& a, float c[kAoConstants], const RECT& rect);
     // Copy's guest lists: count src_rects, dst_points 0 or one per rect
     struct CopyList {
         uint32_t count;
@@ -828,6 +846,7 @@ private:
     float scale_ = 1.0f;
     uint32_t msaa_ = 1;      // samples in use
     uint32_t msaa_set_ = 0;  // the setting they came from
+    Image ao_[kAoTargets];
     uint64_t ao_frame_ = 0;  // presents_ plus one when the occlusion pass last ran, 0 before it ever did
     bool characters_ = false;  // draws between the game's character marks
 
@@ -937,6 +956,7 @@ VulkanBackend::~VulkanBackend() {
         for (Image& i : out_) DestroyImage(i);
         for (Image& i : smaa_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
+        for (Image& i : ao_) DestroyImage(i);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -1368,9 +1388,23 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
 void VulkanBackend::DestroyImage(Image& i) {
     if (i.view) vkDestroyImageView(device_, i.view, nullptr);
     if (i.attach) vkDestroyImageView(device_, i.attach, nullptr);
+    if (i.stencil) vkDestroyImageView(device_, i.stencil, nullptr);
     if (i.image) vkDestroyImage(device_, i.image, nullptr);
     memory_.Free(i.mem);
     i = {};
+}
+
+// Direct3D reads a depth buffer's stencil in green, Vulkan's stencil view has it in red
+VkImageView VulkanBackend::EnsureStencilView(Image& img) {
+    if (img.stencil) return img.stencil;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = img.format;
+    vi.components.g = VK_COMPONENT_SWIZZLE_R;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &vi, nullptr, &img.stencil) != VK_SUCCESS) img.stencil = VK_NULL_HANDLE;
+    return img.stencil;
 }
 
 // host memory that reads back prefers the CPU's cache
@@ -2816,13 +2850,90 @@ void VulkanBackend::ClearChannels(Target& t, const float col[4], uint8_t mask, c
     }
 }
 
+void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]) {
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!OcclusionFits(rt, ds)) return;
+    const Viewport& v = s.viewport;
+    RECT rect = ViewRect(v, *rt);
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    if (!EnsureOcclusionTargets(rt->w, rt->h) || !EnsureStencilView(ds->img)) return;
+    ao_frame_ = presents_ + 1;
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    LOG_FIRST(1, "vulkan: ambient occlusion %s %ux%u, %u samples, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
+              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, ds->samples, 1 / p[0], 1 / p[1], p[4], p[5]);
+    float c[kAoConstants];
+    OcclusionConstants(v, rect, p, c);
+    const char* entry = p[6] ? "gtao" : "occlusion";
+    AoPass raw{.entry = entry, .out = &ao_[0], .depth = &ds->img, .ms_depth = ds->samples > 1};
+    AoPass across{.entry = "occlusion_blur", .out = &ao_[1], .src = &ao_[0], .step_x = 1};
+    AoPass down{.entry = "occlusion_apply", .multiply = true, .out = &rt->img, .src = &ao_[1], .step_y = 1};
+    if (!DrawOcclusionPass(raw, c, rect)) return;
+    if (!DrawOcclusionPass(across, c, rect)) return;
+    if (!DrawOcclusionPass(down, c, rect)) return;
+    rt->drawn = true;
+    rt->fb_fresh = false;
+}
+
+// the frame's own scene only: views drawn to smaller targets are left
+bool VulkanBackend::OcclusionFits(const Target* rt, const Target* ds) const {
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_) return false;
+    return ds->w == rt->w && ds->h == rt->h && ds->samples == rt->samples;
+}
+
+bool VulkanBackend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
+    Image& last = ao_[kAoTargets - 1];
+    if (last.image && last.w == w && last.h == h) return true;
+    for (Image& a : ao_) {
+        Retire(a);
+        if (!CreateImage({Vk(kAoFormat), w, h, kColorUsage}, a)) {
+            LOGE("vulkan: no %ux%u ambient occlusion target", w, h);
+            return false;
+        }
+    }
+    return true;
+}
+
+// t0 the scene's depth, t1 the pass before, t2 the scene's stencil; the depth image is read, so no instance holds it
+bool VulkanBackend::DrawOcclusionPass(const AoPass& a, float c[kAoConstants], const RECT& rect) {
+    PassKey k{kAoHlsl, "vs", a.entry, a.out->format, a.out->samples};
+    k.blend = a.multiply ? PassBlend::Occlusion : PassBlend::Replace;
+    k.defines = a.ms_depth ? "#define MS 1\n" : "";
+    VkPipeline p = EnsurePassPipeline(k);
+    if (!p) return false;
+    c[14] = a.step_x;
+    c[15] = a.step_y;
+    VkImageView views[kStages] = {};
+    for (Image* img : {a.depth, a.src}) {
+        if (img) Transition(*img, kReadOnly);
+    }
+    if (a.depth) {
+        views[0] = a.depth->view;
+        views[2] = a.depth->stencil;
+    }
+    if (a.src) views[1] = a.src->view;
+    SetBlitTarget(*a.out);
+    SetScissor(rect);
+    DrawFullScreen(p, c, kAoConstants * sizeof(float), views);
+    return true;
+}
+
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                           float z, uint32_t stencil) {
+    if (flags & kClearOcclusion) {
+        if (count != kOcclusionRects || !rects) return;
+        float p[4 * kOcclusionRects];
+        std::memcpy(p, rects, sizeof(p));
+        Occlusion(s, p);
+        return;
+    }
     if (flags & kClearCharacters) {
         characters_ = stencil != 0;
         return;
     }
-    if (flags & kClearOcclusion) return;
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);
